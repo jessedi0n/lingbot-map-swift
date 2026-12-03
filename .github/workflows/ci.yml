@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift-and-scripts:
+    name: Swift Tests & Scripts
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run Swift package tests (release)
+        run: swift test -c release
+
+      - name: Run Python script unit tests
+        run: uv run --with pillow --with numpy --with scipy python -m unittest discover -s Tests/Scripts -v
+
+      - name: Build Scanner app for generic iOS
+        run: >
+          xcodebuild
+          -project Examples/Scanner/Scanner.xcodeproj
+          -scheme Scanner
+          -configuration Debug
+          -destination 'generic/platform=iOS'
+          CODE_SIGNING_ALLOWED=NO
+          build

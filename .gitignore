@@ -1,0 +1,16 @@
+.DS_Store
+xcuserdata/
+*.xcuserstate
+DerivedData/
+.build/
+.swiftpm/
+__pycache__/
+
+# Large local files: the checkpoint, exports, and the Core ML model bundle.
+ModelCache/
+Examples/Scanner/App/LingBotMapV1/
+Examples/Scanner/App/ReconstructionModels/
+Examples/Scanner/App/StreamingModels/
+
+# Local private benchmark and experiment logs.
+*.local.md

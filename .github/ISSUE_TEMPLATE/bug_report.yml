@@ -1,0 +1,28 @@
+name: Bug report
+description: Something doesn't work or gives wrong results
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device and iOS version
+      placeholder: iPhone 16, iOS 26.2
+    validations:
+      required: true
+  - type: textarea
+    id: scan
+    attributes:
+      label: Scan details
+      description: Optional. The kind of space, the lighting, and how you moved. Attaching the Scan Recording (.lingbotscan) from the share menu helps most.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Optional. Console output from the `LingBotMap` and `LingBotScanner` log subsystems is useful.

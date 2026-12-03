@@ -1,0 +1,10 @@
+lingbot-map-swift
+Copyright 2026 lingbot-map-swift contributors
+
+This product includes model weights and sample media from LingBot-Map
+(https://github.com/Robbyant/lingbot-map), Copyright Robbyant Team,
+licensed under the Apache License, Version 2.0. The weights were converted
+to Core ML, split into stages and quantized to 4 bits.
+
+LingBot-Map builds on DINOv2 (https://github.com/facebookresearch/dinov2),
+licensed under the Apache License, Version 2.0.

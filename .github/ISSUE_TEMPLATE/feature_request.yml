@@ -1,0 +1,16 @@
+name: Idea or improvement
+description: Suggest a feature, a speed-up, or a quality improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Idea
+      description: What should change, and why does it help scanning?
+    validations:
+      required: true
+  - type: textarea
+    id: measure
+    attributes:
+      label: How would we measure it?
+      description: Optional. Which numbers should improve, such as accuracy on the reference rooms or the final-pass time? See PLAN.md.

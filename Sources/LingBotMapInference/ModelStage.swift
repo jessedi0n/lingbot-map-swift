@@ -1,0 +1,53 @@
+import Foundation
+import LingBotMapCore
+
+/// One Core ML package of the split model, as listed in `ReconstructionStages.json`.
+struct ModelStage: Decodable, Sendable {
+    let name: String
+    let inputs: [String]
+    let outputs: [String]
+    /// When `true`, Core ML can run this stage on the Neural Engine (`.all`) even when
+    /// the engine defaults to `.cpuAndGPU` for 4-bit attention stages.
+    let preferNeuralEngine: Bool?
+
+    private static let defaultNeuralEngineStages: Set<String> = ["ImageTokens", "DenseDepth"]
+
+    var usesNeuralEngine: Bool {
+        preferNeuralEngine ?? Self.defaultNeuralEngineStages.contains(name)
+    }
+
+    static func load(from models: ModelLocation) throws -> [Self] {
+        guard let url = models.url("ReconstructionStages", extension: "json") else {
+            throw ReconstructionError.missingModels
+        }
+        let stages = try JSONDecoder().decode([Self].self, from: Data(contentsOf: url))
+        guard stages.first?.name == "ImageTokens",
+              stages.last?.name == "CameraPose",
+              stages.dropLast().last?.name == "DenseDepth",
+              stages.count(where: { $0.outputs.contains("tap") }) == 4 else {
+            throw ReconstructionError.incompatibleModel("Reconstruction manifest")
+        }
+        return stages
+    }
+}
+
+/// Where the compiled stages and `ReconstructionStages.json` are.
+public enum ModelLocation: Sendable {
+    /// The bundle root or its `LingBotMapV1` folder.
+    case bundle(Bundle)
+    /// A folder of compiled `.mlmodelc` stages.
+    case directory(URL)
+
+    func url(_ name: String, extension suffix: String) -> URL? {
+        switch self {
+        case .bundle(let bundle):
+            return bundle.url(forResource: name, withExtension: suffix)
+                ?? bundle.url(forResource: name, withExtension: suffix, subdirectory: "LingBotMapV1")
+                ?? bundle.url(forResource: name, withExtension: suffix, subdirectory: "ReconstructionModels")
+                ?? bundle.url(forResource: name, withExtension: suffix, subdirectory: "StreamingModels")
+        case .directory(let directory):
+            let url = directory.appending(path: "\(name).\(suffix)")
+            return FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) ? url : nil
+        }
+    }
+}
