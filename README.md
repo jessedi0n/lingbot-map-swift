@@ -7,7 +7,7 @@
 [![Core ML + Metal](https://img.shields.io/badge/Core%20ML-ANE%20%2B%20GPU%20%2B%20MLState-34C759)](#performance--accuracy)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-`lingbot-map-swift` is a Swift package and ready-to-build iPhone scanner app that turns ordinary tracked RGB camera video into metric 3D rooms and objects — computed 100% on-device with Core ML, Metal, and ARKit. It runs [Robbyant LingBot-Map v1](https://github.com/Robbyant/lingbot-map) (1.2B parameters) natively on Apple Silicon without LiDAR, a server, or a cloud account.
+`lingbot-map-swift` is a Swift package and ready-to-build iPhone scanner app that turns ordinary tracked RGB camera video into metric 3D rooms and objects — computed 100% on-device with Core ML, Metal, and ARKit. It runs a **custom quantized Core ML conversion** (mixed `int8`/`int4`, 11 grouped stages with `MLState` KV cache, ~684 MB download) of upstream [Robbyant LingBot-Map v1](https://github.com/Robbyant/lingbot-map) (1.2B parameters) natively on Apple Silicon — no LiDAR, no server, and no cloud account. Full conversion scripts are included in `scripts/` to reproduce the bundle from the upstream weights.
 
 > [!NOTE]
 > Community project — not affiliated with Robbyant.
