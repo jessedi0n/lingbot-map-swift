@@ -12,20 +12,31 @@ public actor ReconstructionEngine {
     private static let channels = 2_048
     /// Left free for attention features, fusion, ARKit, and the renderer.
     private static let reservedMemory = 1_200 * 1_048_576
+    /// Windows whose attention features may be in memory at once while windows are pipelined,
+    /// and per call when stages cannot stay loaded.
+    private static let windowsInFlight = 2
     private var loaded: [String: MLModel] = [:]
     private var loadedSide = 0
     private var cachedStages: [ModelStage]?
     let models: ModelLocation
     let computeUnits: MLComputeUnits
+    let pipelinesWindows: Bool
     private let logger = Logger(subsystem: "LingBotMap", category: "inference")
     /// True once preview stages have been loaded and warmed up for inference.
     public private(set) var isPrepared = false
     /// Measurements of the most recent `observe` call.
     public private(set) var lastMetrics: InferenceMetrics?
 
-    public init(models: ModelLocation = .bundle(.main), computeUnits: MLComputeUnits = .cpuAndGPU) {
+    /// - Parameter pipelinesWindows: When `true` (the default) and every stage fits in memory,
+    ///   several windows overlap: one window's Neural Engine stages run while another window's GPU
+    ///   stages run. Each window's results are identical to running the windows one after another.
+    public init(
+        models: ModelLocation = .bundle(.main), computeUnits: MLComputeUnits = .cpuAndGPU,
+        pipelinesWindows: Bool = true
+    ) {
         self.models = models
         self.computeUnits = computeUnits
+        self.pipelinesWindows = pipelinesWindows
     }
 
     /// Returns `true` when `ReconstructionStages.json` is present at `models`.
@@ -41,18 +52,76 @@ public actor ReconstructionEngine {
         try await observe(windows: [frames], side: ModelInput.previewSide, progress: progress)[0]
     }
 
-    /// Reconstructs several windows stage by stage, so each model loads once per call.
+    /// Reconstructs several windows and returns each window's observations in order.
     /// `side` is `ModelInput.previewSide` or `ModelInput.detailSide`.
     public func observe(
         windows: [[[UInt8]]], side: Int,
         progress: @Sendable (Int, Int) async -> Void = { _, _ in }
     ) async throws -> [[DepthObservation]] {
+        try validate(windows, side: side)
         let stages = try loadStages()
+        if let resident = try pipelineModels(stages, side: side, windows: windows.count) {
+            // The pipeline awaits every window before returning, so `progress` does not outlive the call.
+            return try await withoutActuallyEscaping(progress) { progress in
+                try await pipelined(
+                    windows: windows, side: side, stages: stages, models: resident.models,
+                    loading: resident.loading, progress: progress, onWindow: nil
+                )
+            }
+        }
+        return try await observeStageByStage(windows: windows, side: side, progress: progress)
+    }
+
+    /// Reconstructs a whole pass and hands each window's observations to `onWindow` in window order
+    /// as soon as they are ready, while later windows still run. At most two windows' attention
+    /// features are in memory at a time, however many windows there are.
+    ///
+    /// `progress` receives the completed and total model predictions of the pass.
+    public func observe(
+        windows: [[[UInt8]]], side: Int,
+        progress: @escaping @Sendable (Int, Int) async -> Void = { _, _ in },
+        onWindow: @escaping @Sendable (Int, [DepthObservation]) async throws -> Void
+    ) async throws {
+        try validate(windows, side: side)
+        let stages = try loadStages()
+        if let resident = try pipelineModels(stages, side: side, windows: windows.count) {
+            _ = try await pipelined(
+                windows: windows, side: side, stages: stages, models: resident.models,
+                loading: resident.loading, progress: progress, onWindow: onWindow
+            )
+            return
+        }
+        // Without room for every stage, run the stages of a few windows at a time, loading each model once per batch.
+        let batches = stride(from: 0, to: windows.count, by: Self.windowsInFlight).map {
+            $0..<min($0 + Self.windowsInFlight, windows.count)
+        }
+        for (batchIndex, batch) in batches.enumerated() {
+            let batchCount = batches.count
+            let observations = try await observeStageByStage(
+                windows: Array(windows[batch]), side: side
+            ) { completed, total in
+                await progress(batchIndex * total + completed, batchCount * total)
+            }
+            for (index, window) in zip(batch, observations) {
+                try await onWindow(index, window)
+            }
+        }
+    }
+
+    private func validate(_ windows: [[[UInt8]]], side: Int) throws {
         guard [ModelInput.previewSide, ModelInput.detailSide].contains(side),
               windows.allSatisfy({ $0.count == ModelInput.framesPerWindow && $0.allSatisfy { $0.count == side * side * 4 } }) else {
             throw ReconstructionError.invalidFrame
         }
+    }
 
+    /// Runs one stage at a time over all windows, so each model loads once per call even when
+    /// memory does not allow keeping models loaded.
+    private func observeStageByStage(
+        windows: [[[UInt8]]], side: Int,
+        progress: @Sendable (Int, Int) async -> Void
+    ) async throws -> [[DepthObservation]] {
+        let stages = try loadStages()
         // Load one stage at a time and retain only the four taps used by dense depth.
         var next = try windows.map { try imageTensor($0, side: side) }
         var taps = [[MLMultiArray]](repeating: [], count: windows.count)
@@ -147,6 +216,195 @@ public actor ReconstructionEngine {
         isPrepared = true
         logger.notice("Prepared preview models: \(metrics.summary, privacy: .public)")
         return metrics
+    }
+
+    // MARK: - Pipelined windows
+
+    private enum PipelineEvent: Sendable {
+        /// The window finished its leading Neural Engine stages, so the next window may start them.
+        case leadingStagesDone
+        case finished(Int, [DepthObservation], [String: Duration])
+        case failed(any Error)
+    }
+
+    /// Loads every stage of `side` and returns them when pipelining applies and all of them stay
+    /// loaded. Returns `nil` to fall back to running one stage at a time.
+    private func pipelineModels(
+        _ stages: [ModelStage], side: Int, windows: Int
+    ) throws -> (models: [String: SharedModel], loading: Duration)? {
+        let alreadyResident = loadedSide == side && stages.allSatisfy { loaded[$0.name] != nil }
+        guard pipelinesWindows, windows > 1,
+              alreadyResident || Self.availableMemory() > Self.reservedMemory else {
+            return nil
+        }
+        var time = Duration.zero
+        var models: [String: SharedModel] = [:]
+        for stage in stages {
+            try Task.checkCancellation()
+            models[stage.name] = SharedModel(model: try load(stage, side: side, time: &time))
+        }
+        // `load` only keeps models while memory allows. Pipelining needs all of them at once.
+        guard loadedSide == side, stages.allSatisfy({ loaded[$0.name] != nil }) else { return nil }
+        return (models, time)
+    }
+
+    /// Runs up to `windowsInFlight` windows at once. A window starts once the previous one has passed
+    /// its leading Neural Engine stages, so the windows stay staggered: while one runs attention on
+    /// the GPU, the next encodes its images on the Neural Engine, and the previous one predicts depth.
+    private func pipelined(
+        windows: [[[UInt8]]], side: Int, stages: [ModelStage], models: [String: SharedModel],
+        loading: Duration,
+        progress: @escaping @Sendable (Int, Int) async -> Void,
+        onWindow: (@Sendable (Int, [DepthObservation]) async throws -> Void)?
+    ) async throws -> [[DepthObservation]] {
+        let started = ContinuousClock.now
+        var metrics = InferenceMetrics(side: side, windows: windows.count)
+        metrics.loading = loading
+        let backbone = stages.dropLast(2).count
+        let leading = min(max(1, stages.dropLast(2).prefix(while: \.usesNeuralEngine).count), backbone)
+        let perWindow = backbone + 1 + ModelInput.framesPerWindow
+        let total = windows.count * perWindow
+        let counter = PredictionCounter()
+        let report: @Sendable () async -> Void = {
+            let completed = await counter.increment()
+            await progress(completed, total)
+        }
+
+        let (events, eventSink) = AsyncStream.makeStream(of: PipelineEvent.self)
+        let (deliveries, deliverySink) = AsyncStream.makeStream(of: (Int, [DepthObservation]).self)
+        var results = [[DepthObservation]](repeating: [], count: onWindow == nil ? windows.count : 0)
+        var delivered = 0
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            if let onWindow {
+                // Deliver in order on a separate task, so the caller's work overlaps later windows.
+                group.addTask {
+                    do {
+                        for await (index, observations) in deliveries {
+                            try await onWindow(index, observations)
+                        }
+                    } catch {
+                        eventSink.yield(.failed(error))
+                        throw error
+                    }
+                }
+            }
+            var next = 0, running = 0, leadingBusy = false
+            var ready: [Int: [DepthObservation]] = [:]
+            var iterator = events.makeAsyncIterator()
+            while delivered < windows.count {
+                while next < windows.count, running < Self.windowsInFlight, !leadingBusy {
+                    let index = next, frames = windows[index]
+                    group.addTask {
+                        await self.runWindow(
+                            index, frames: frames, side: side, stages: stages, models: models,
+                            leading: leading, events: eventSink, report: report
+                        )
+                    }
+                    next += 1
+                    running += 1
+                    leadingBusy = true
+                }
+                guard let event = await iterator.next() else { break }
+                switch event {
+                case .leadingStagesDone:
+                    leadingBusy = false
+                case .finished(let index, let observations, let stageTimes):
+                    running -= 1
+                    for (name, duration) in stageTimes { metrics.stages[name, default: .zero] += duration }
+                    ready[index] = observations
+                    while let observations = ready.removeValue(forKey: delivered) {
+                        if onWindow == nil {
+                            results[delivered] = observations
+                        } else {
+                            deliverySink.yield((delivered, observations))
+                        }
+                        delivered += 1
+                    }
+                case .failed(let error):
+                    deliverySink.finish()
+                    throw error
+                }
+            }
+            deliverySink.finish()
+            try await group.waitForAll()
+        }
+        eventSink.finish()
+        try Task.checkCancellation()
+        guard delivered == windows.count else { throw CancellationError() }
+
+        metrics.elapsed = started.duration(to: .now)
+        metrics.availableMemory = Self.availableMemory()
+        metrics.thermalState = ProcessInfo.processInfo.thermalState
+        lastMetrics = metrics
+        if side == ModelInput.previewSide { isPrepared = true }
+        logger.notice("\(metrics.summary, privacy: .public)")
+        return results
+    }
+
+    private func runWindow(
+        _ index: Int, frames: [[UInt8]], side: Int, stages: [ModelStage], models: [String: SharedModel],
+        leading: Int, events: AsyncStream<PipelineEvent>.Continuation, report: @Sendable () async -> Void
+    ) async {
+        do {
+            var stageTimes: [String: Duration] = [:]
+            var next = try imageTensor(frames, side: side)
+            var taps: [MLMultiArray] = []
+            for (position, stage) in stages.dropLast(2).enumerated() {
+                try Task.checkCancellation()
+                let values = try await predict(stage, with: try model(stage, in: models), arrays: [next], timings: &stageTimes)
+                next = values[0]
+                if values.count == 2 { taps.append(values[1]) }
+                if position + 1 == leading { events.yield(.leadingStagesDone) }
+                await report()
+            }
+            guard taps.count == 4, let depth = stages.dropLast().last, let camera = stages.last else {
+                throw ReconstructionError.missingModels
+            }
+            try Task.checkCancellation()
+            let pose = try await predict(camera, with: try model(camera, in: models), arrays: [taps[3]], timings: &stageTimes)[0]
+            await report()
+            var observations: [DepthObservation] = []
+            observations.reserveCapacity(ModelInput.framesPerWindow)
+            for frame in 0..<ModelInput.framesPerWindow {
+                try Task.checkCancellation()
+                let features = try taps.map { try frameTap($0, index: frame, side: side) }
+                let values = try await predict(depth, with: try model(depth, in: models), arrays: features, timings: &stageTimes)
+                observations.append(try observation(
+                    for: frames[frame], side: side, index: frame,
+                    depth: values[0], confidence: values[1], pose: pose
+                ))
+                await report()
+            }
+            events.yield(.finished(index, observations, stageTimes))
+        } catch {
+            events.yield(.failed(error))
+        }
+    }
+
+    private func model(_ stage: ModelStage, in models: [String: SharedModel]) throws -> SharedModel {
+        guard let model = models[stage.name] else { throw ReconstructionError.missingModels }
+        return model
+    }
+
+    /// Predicts asynchronously, so other windows can use the other compute units meanwhile.
+    private func predict(
+        _ stage: ModelStage, with model: SharedModel, arrays: [MLMultiArray], timings: inout [String: Duration]
+    ) async throws -> [MLMultiArray] {
+        guard stage.inputs.count == arrays.count else {
+            throw ReconstructionError.incompatibleModel(stage.name)
+        }
+        let input = SharedFeatures(
+            provider: try MLDictionaryFeatureProvider(dictionary: Dictionary(uniqueKeysWithValues: zip(stage.inputs, arrays)))
+        )
+        let started = ContinuousClock.now
+        let output = try await model.prediction(from: input)
+        timings[stage.name, default: .zero] += started.duration(to: .now)
+        return try stage.outputs.map { outputName in
+            guard let array = output.provider.featureValue(for: outputName)?.multiArrayValue else {
+                throw ReconstructionError.incompatibleModel(stage.name)
+            }
+            return array
+        }
     }
 
     private func loadStages() throws -> [ModelStage] {
@@ -286,4 +544,29 @@ public actor ReconstructionEngine {
     private static func availableMemory() -> Int {
         CoreMLInferenceHelpers.availableMemory()
     }
+}
+
+/// Counts completed predictions across concurrently running windows.
+private actor PredictionCounter {
+    private var completed = 0
+
+    func increment() -> Int {
+        completed += 1
+        return completed
+    }
+}
+
+/// A loaded stage shared by concurrently running windows. Core ML's asynchronous prediction API
+/// is thread-safe and may run several predictions of one model at a time.
+private struct SharedModel: @unchecked Sendable {
+    let model: MLModel
+
+    func prediction(from input: SharedFeatures) async throws -> SharedFeatures {
+        SharedFeatures(provider: try await model.prediction(from: input.provider))
+    }
+}
+
+/// Inputs and outputs of one prediction, owned by one window at a time.
+private struct SharedFeatures: @unchecked Sendable {
+    let provider: MLFeatureProvider
 }

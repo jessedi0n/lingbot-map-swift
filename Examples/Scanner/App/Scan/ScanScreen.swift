@@ -26,11 +26,6 @@ struct ScanScreen: View {
             .onChange(of: setup.isReady, installDownloadedModels)
             .onChange(of: setup.downloadedStreamingModels != nil, installDownloadedStreamingModels)
             .task { await prepare() }
-            #if DEBUG
-            .task {
-                if SampleScan.isRequested { scan.runSample() }
-            }
-            #endif
     }
 
     /// The capture and result flow stays up for every phase except `.ready`.
@@ -46,6 +41,11 @@ struct ScanScreen: View {
         scan.library = library
         await library.load()
         await setup.check()
+        if let models = setup.downloadedModels { scan.useModels(models) }
+        if let streaming = setup.downloadedStreamingModels { scan.useStreamingModels(streaming) }
+        #if DEBUG
+        if SampleScan.isRequested, setup.isReady { scan.runSample() }
+        #endif
     }
 
     private func installDownloadedModels(_ wasReady: Bool, _ isReady: Bool) {

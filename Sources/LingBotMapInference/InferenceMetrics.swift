@@ -6,8 +6,11 @@ public struct InferenceMetrics: Sendable {
     public var windows = 0
     /// Time spent loading models, including Neural Engine compilation.
     public var loading = Duration.zero
-    /// Time spent in predictions, per stage name.
+    /// Time spent in predictions, per stage name. When windows are pipelined, stages of different
+    /// windows overlap, so the sum can exceed `elapsed`.
     public var stages: [String: Duration] = [:]
+    /// Wall-clock time of the call when windows were pipelined.
+    public var elapsed: Duration?
     /// Memory still available to the app when the call finished, in bytes.
     public var availableMemory = 0
     /// Thermal state of the device when the call finished.
@@ -19,8 +22,9 @@ public struct InferenceMetrics: Sendable {
         let slowest = stages.sorted { $0.value > $1.value }.prefix(4)
             .map { "\($0.key) \($0.value.formatted(.units(allowed: [.milliseconds])))" }
             .joined(separator: ", ")
+        let wall = elapsed.map { ", pipelined in \($0.formatted(.units(allowed: [.milliseconds])))" } ?? ""
         return "\(side) px × \(windows): loading \(loading.formatted(.units(allowed: [.milliseconds]))), "
-            + "prediction \(prediction.formatted(.units(allowed: [.milliseconds]))) (\(slowest)), "
+            + "prediction \(prediction.formatted(.units(allowed: [.milliseconds]))) (\(slowest))\(wall), "
             + "\(availableMemory / 1_048_576) MB free, thermal \(Self.thermalName(thermalState))"
     }
 

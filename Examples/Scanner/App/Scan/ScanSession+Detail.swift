@@ -29,30 +29,19 @@ extension ScanSession {
                     if let self, self.scanID == id { self.isEngineReady = false }
                 }
                 let fusion = ScanFusion()
-                // Two windows at a time keep the attention features within memory.
-                // Overlap CPU registration of batch N with GPU inference of batch N+1.
-                let batchSize = 2
-                var pendingRegistration: Task<Void, Error>?
-                defer { pendingRegistration?.cancel() }
-                for start in stride(from: 0, to: windows.count, by: batchSize) {
-                    let batch = Array(windows[start..<min(start + batchSize, windows.count)])
-                    let observations = try await engine.observe(
-                        windows: batch.map { $0.map(\.rgb) }, side: ModelInput.detailSide
-                    ) { [weak self] completed, total in
-                        let done = Double(start) + Double(batch.count) * Double(completed) / Double(max(total, 1))
-                        await self?.updateDetailProgress(done / Double(windows.count), id: id)
-                    }
-                    #if DEBUG
-                    if SampleScan.isRequested, let metrics = await engine.lastMetrics { print("Detail batch: \(metrics.summary)") }
-                    #endif
-                    try await pendingRegistration?.value
-                    pendingRegistration = Task {
-                        for (frames, depth) in zip(batch, observations) {
-                            try await fusion.register(frames: frames, depth: depth)
-                        }
-                    }
+                // The engine keeps at most two windows' attention features in memory, overlaps one
+                // window's Neural Engine stages with another's GPU stages, and hands over each window
+                // in order while later windows still run, so registration overlaps inference.
+                try await engine.observe(
+                    windows: windows.map { $0.map(\.rgb) }, side: ModelInput.detailSide
+                ) { [weak self] completed, total in
+                    await self?.updateDetailProgress(Double(completed) / Double(max(total, 1)), id: id)
+                } onWindow: { index, observations in
+                    try await fusion.register(frames: windows[index], depth: observations)
                 }
-                try await pendingRegistration?.value
+                #if DEBUG
+                if SampleScan.isRequested, let metrics = await engine.lastMetrics { print("Detail inference: \(metrics.summary)") }
+                #endif
                 await engine.releaseModels()
                 let result = try await fusion.refine()
                 let surfacesStart = ContinuousClock.now
