@@ -32,14 +32,23 @@ struct StreamingManifest: Decodable, Sendable {
             throw ReconstructionError.missingModels
         }
         let manifest = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        let hasCameraPose = manifest.stages.dropLast().last?.name == "CameraPose"
         guard manifest.stages.first?.name == "ImageTokens",
               manifest.stages.last?.name == "DenseDepth",
-              manifest.stages.dropLast().last?.name == "CameraPose",
               manifest.stages.count(where: { $0.outputs.contains("tap") }) == 4,
               manifest.maxFrames >= 2 else {
             throw ReconstructionError.incompatibleModel("Streaming manifest")
         }
+        _ = hasCameraPose
         return manifest
+    }
+
+    var cameraStage: Stage? { stages.dropLast().last?.name == "CameraPose" ? stages.dropLast().last : nil }
+    var depthStage: Stage? { stages.last?.name == "DenseDepth" ? stages.last : nil }
+    var backboneStages: ArraySlice<Stage> { stages.dropLast(cameraStage != nil ? 2 : 1) }
+
+    func activeStages(predictingCameraPose: Bool) -> [Stage] {
+        predictingCameraPose ? stages : stages.filter { $0.name != "CameraPose" }
     }
 }
 
@@ -50,6 +59,7 @@ struct StreamingManifest: Decodable, Sendable {
 public actor StreamingReconstructionEngine {
     let models: ModelLocation
     let computeUnits: MLComputeUnits
+    let predictsCameraPose: Bool
     private var manifest: StreamingManifest?
     private var loaded: [String: MLModel] = [:]
     private var states: [String: MLState] = [:]
@@ -68,9 +78,13 @@ public actor StreamingReconstructionEngine {
     /// Measurements of the most recent `observe(frame:)` call.
     public private(set) var lastMetrics: InferenceMetrics?
 
-    public init(models: ModelLocation = .bundle(.main), computeUnits: MLComputeUnits = .cpuAndGPU) {
+    public init(
+        models: ModelLocation = .bundle(.main), computeUnits: MLComputeUnits = .cpuAndGPU,
+        predictsCameraPose: Bool = false
+    ) {
         self.models = models
         self.computeUnits = computeUnits
+        self.predictsCameraPose = predictsCameraPose
     }
 
     /// Returns `true` when `StreamingStages.json` is present at `models`.
@@ -87,7 +101,7 @@ public actor StreamingReconstructionEngine {
     public func preload() throws {
         let manifest = try loadManifest()
         var time = Duration.zero
-        for stage in manifest.stages {
+        for stage in manifest.activeStages(predictingCameraPose: predictsCameraPose) {
             try Task.checkCancellation()
             let model = try load(stage, time: &time)
             if stage.isStateful, states[stage.name] == nil {
@@ -104,7 +118,7 @@ public actor StreamingReconstructionEngine {
         if isPrepared { return PreparationMetrics() }
         let manifest = try loadManifest()
         var metrics = PreparationMetrics()
-        for stage in manifest.stages {
+        for stage in manifest.activeStages(predictingCameraPose: predictsCameraPose) {
             try Task.checkCancellation()
             let model = try load(stage, time: &metrics.loading)
             if stage.isStateful, states[stage.name] == nil {
@@ -183,7 +197,7 @@ public actor StreamingReconstructionEngine {
 
         // Backbone stages: ImageTokens -> ImageAttention06..24 -> grouped (or per-block) SceneAttention.
         isStateDirty = true
-        for stage in manifest.stages.dropLast(2) {
+        for stage in manifest.backboneStages {
             try Task.checkCancellation()
             let model = try load(stage, time: &metrics.loading)
             let feed: [String: MLMultiArray]
@@ -213,19 +227,24 @@ public actor StreamingReconstructionEngine {
         }
 
         guard taps.count == 4,
-              let cameraStage = manifest.stages.dropLast().last,
-              let depthStage = manifest.stages.last else {
+              let depthStage = manifest.depthStage else {
             throw ReconstructionError.missingModels
         }
 
-        try Task.checkCancellation()
-        let cameraModel = try load(cameraStage, time: &metrics.loading)
-        let poseValues = try predict(
-            cameraStage,
-            with: cameraModel,
-            feed: ["last_tap": taps[3], "slot": slotTensor, "cam_mask": camMask],
-            metrics: &metrics
-        )
+        let pose: MLMultiArray?
+        if predictsCameraPose {
+            guard let cameraStage = manifest.cameraStage else { throw ReconstructionError.missingModels }
+            try Task.checkCancellation()
+            let cameraModel = try load(cameraStage, time: &metrics.loading)
+            pose = try predict(
+                cameraStage,
+                with: cameraModel,
+                feed: ["last_tap": taps[3], "slot": slotTensor, "cam_mask": camMask],
+                metrics: &metrics
+            )[0]
+        } else {
+            pose = nil
+        }
 
         try Task.checkCancellation()
         let depthModel = try load(depthStage, time: &metrics.loading)
@@ -250,7 +269,7 @@ public actor StreamingReconstructionEngine {
             side: side,
             depth: depthValues[0],
             confidence: depthValues[1],
-            pose: poseValues[0]
+            pose: pose
         )
     }
 
@@ -379,7 +398,7 @@ public actor StreamingReconstructionEngine {
     }
 
     private func observation(
-        for frame: [UInt8], side: Int, depth: MLMultiArray, confidence: MLMultiArray, pose: MLMultiArray
+        for frame: [UInt8], side: Int, depth: MLMultiArray, confidence: MLMultiArray, pose: MLMultiArray?
     ) throws -> DepthObservation {
         try CoreMLInferenceHelpers.observation(
             for: frame, side: side, poseCount: 1, poseIndex: 0,

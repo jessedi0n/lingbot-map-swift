@@ -57,29 +57,53 @@ enum CoreMLInferenceHelpers {
         poseIndex: Int,
         depth: MLMultiArray,
         confidence: MLMultiArray,
-        pose: MLMultiArray,
+        pose: MLMultiArray?,
         modelLabel: String
     ) throws -> DepthObservation {
         guard depth.shape.map(\.intValue) == [1, 1, side, side, 1],
               confidence.shape.map(\.intValue) == [1, 1, side, side],
-              depth.dataType == .float32, confidence.dataType == .float32,
-              pose.shape.map(\.intValue) == [1, poseCount, 9] else {
+              depth.dataType == .float32, confidence.dataType == .float32 else {
             throw ReconstructionError.incompatibleModel(modelLabel)
         }
-        let values = (0..<9).map { pose[[0, NSNumber(value: poseIndex), NSNumber(value: $0)]].floatValue }
-        guard values.allSatisfy(\.isFinite), (0.01..<3.13).contains(values[7]), (0.01..<3.13).contains(values[8]) else {
-            throw ReconstructionError.invalidGeometry
+        let translation: SIMD3<Float>
+        let rotation: simd_quatf
+        let fieldOfView: SIMD2<Float>
+        if let pose {
+            guard pose.shape.map(\.intValue) == [1, poseCount, 9] else {
+                throw ReconstructionError.incompatibleModel(modelLabel)
+            }
+            let values = (0..<9).map { pose[[0, NSNumber(value: poseIndex), NSNumber(value: $0)]].floatValue }
+            guard values.allSatisfy(\.isFinite), (0.01..<3.13).contains(values[7]), (0.01..<3.13).contains(values[8]) else {
+                throw ReconstructionError.invalidGeometry
+            }
+            let q = simd_quatf(ix: values[3], iy: values[4], iz: values[5], r: values[6])
+            guard q.length > 0.0001 else { throw ReconstructionError.invalidGeometry }
+            translation = SIMD3(values[0], values[1], values[2])
+            rotation = q.normalized
+            fieldOfView = SIMD2(values[8], values[7])
+        } else {
+            translation = .zero
+            rotation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            fieldOfView = .zero
         }
-        let rotation = simd_quatf(ix: values[3], iy: values[4], iz: values[5], r: values[6])
-        guard rotation.length > 0.0001 else { throw ReconstructionError.invalidGeometry }
+        let depthValues = depthPixels(depth, side: side)
+        let confidenceValues = depthPixels(confidence, side: side)
+        if pose == nil {
+            var validCount = 0
+            for (d, c) in zip(depthValues, confidenceValues) {
+                guard d.isFinite, c.isFinite else { throw ReconstructionError.invalidGeometry }
+                if d > 0.01, c > 0 { validCount += 1 }
+            }
+            guard validCount >= side else { throw ReconstructionError.invalidGeometry }
+        }
         return DepthObservation(
             rgb: frame,
             side: side,
-            depth: depthPixels(depth, side: side),
-            confidence: depthPixels(confidence, side: side),
-            translation: SIMD3(values[0], values[1], values[2]),
-            rotation: rotation.normalized,
-            fieldOfView: SIMD2(values[8], values[7])
+            depth: depthValues,
+            confidence: confidenceValues,
+            translation: translation,
+            rotation: rotation,
+            fieldOfView: fieldOfView
         )
     }
 

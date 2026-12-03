@@ -27,7 +27,7 @@ extension ReconstructionEngine {
     /// Inspects per-operation device placement for every model stage using `MLComputePlan`.
     /// Use this before committing to a Neural Engine or multifunction export.
     public func computePlan(side: Int = ModelInput.previewSide) async throws -> [StageComputePlan] {
-        let stages = try ModelStage.load(from: models)
+        let stages = try ModelStage.load(from: models).activeStages(predictingCameraPose: predictsCameraPose)
         var results: [StageComputePlan] = []
         results.reserveCapacity(stages.count)
 
@@ -102,10 +102,11 @@ extension StreamingReconstructionEngine {
     /// Inspects per-operation device placement for every streaming stage using `MLComputePlan`.
     public func computePlan() async throws -> [StageComputePlan] {
         let manifest = try StreamingManifest.load(from: models)
+        let stages = manifest.activeStages(predictingCameraPose: predictsCameraPose)
         var results: [StageComputePlan] = []
-        results.reserveCapacity(manifest.stages.count)
+        results.reserveCapacity(stages.count)
 
-        for stage in manifest.stages {
+        for stage in stages {
             try Task.checkCancellation()
             guard let url = models.url(stage.name, extension: "mlmodelc") else {
                 throw ReconstructionError.incompatibleModel(stage.name)

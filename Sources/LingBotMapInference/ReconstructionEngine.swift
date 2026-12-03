@@ -21,22 +21,27 @@ public actor ReconstructionEngine {
     let models: ModelLocation
     let computeUnits: MLComputeUnits
     let pipelinesWindows: Bool
+    let predictsCameraPose: Bool
     private let logger = Logger(subsystem: "LingBotMap", category: "inference")
     /// True once preview stages have been loaded and warmed up for inference.
     public private(set) var isPrepared = false
     /// Measurements of the most recent `observe` call.
     public private(set) var lastMetrics: InferenceMetrics?
 
-    /// - Parameter pipelinesWindows: When `true` (the default) and every stage fits in memory,
-    ///   several windows overlap: one window's Neural Engine stages run while another window's GPU
-    ///   stages run. Each window's results are identical to running the windows one after another.
+    /// - Parameters:
+    ///   - pipelinesWindows: When `true` (the default) and every stage fits in memory,
+    ///     several windows overlap: one window's Neural Engine stages run while another window's GPU
+    ///     stages run. Each window's results are identical to running the windows one after another.
+    ///   - predictsCameraPose: When `false` (the default), skips loading and running the 110 MB
+    ///     `CameraPose` head because tracked ARKit poses and triangulation supply camera geometry.
     public init(
         models: ModelLocation = .bundle(.main), computeUnits: MLComputeUnits = .cpuAndGPU,
-        pipelinesWindows: Bool = true
+        pipelinesWindows: Bool = true, predictsCameraPose: Bool = false
     ) {
         self.models = models
         self.computeUnits = computeUnits
         self.pipelinesWindows = pipelinesWindows
+        self.predictsCameraPose = predictsCameraPose
     }
 
     /// Returns `true` when `ReconstructionStages.json` is present at `models`.
@@ -122,12 +127,17 @@ public actor ReconstructionEngine {
         progress: @Sendable (Int, Int) async -> Void
     ) async throws -> [[DepthObservation]] {
         let stages = try loadStages()
+        let backbone = stages.backboneStages
+        guard let depth = stages.depthStage else { throw ReconstructionError.missingModels }
+        let camera = predictsCameraPose ? stages.cameraStage : nil
+        if predictsCameraPose, camera == nil { throw ReconstructionError.missingModels }
         // Load one stage at a time and retain only the four taps used by dense depth.
         var next = try windows.map { try imageTensor($0, side: side) }
         var taps = [[MLMultiArray]](repeating: [], count: windows.count)
         var metrics = InferenceMetrics(side: side, windows: windows.count)
-        let total = stages.count + ModelInput.framesPerWindow - 1
-        for (index, stage) in stages.dropLast(2).enumerated() {
+        let activeCount = backbone.count + (camera != nil ? 1 : 0) + 1
+        let total = activeCount + ModelInput.framesPerWindow - 1
+        for (index, stage) in backbone.enumerated() {
             try Task.checkCancellation()
             await progress(index, total)
             let model = try load(stage, side: side, time: &metrics.loading)
@@ -140,18 +150,18 @@ public actor ReconstructionEngine {
         }
         next.removeAll()
 
-        guard taps.allSatisfy({ $0.count == 4 }), let depth = stages.dropLast().last, let camera = stages.last else {
+        guard taps.allSatisfy({ $0.count == 4 }) else {
             throw ReconstructionError.missingModels
         }
 
-        await progress(stages.count - 2, total)
-        try Task.checkCancellation()
-        var poses: [MLMultiArray] = []
-        do {
+        var poses = [MLMultiArray?](repeating: nil, count: windows.count)
+        if let camera {
+            await progress(backbone.count, total)
+            try Task.checkCancellation()
             let model = try load(camera, side: side, time: &metrics.loading)
-            for window in taps {
+            for window in taps.indices {
                 try Task.checkCancellation()
-                poses.append(try predict(camera, with: model, arrays: [window[3]], metrics: &metrics)[0])
+                poses[window] = try predict(camera, with: model, arrays: [taps[window][3]], metrics: &metrics)[0]
             }
         }
         try Task.checkCancellation()
@@ -159,11 +169,12 @@ public actor ReconstructionEngine {
         var observations = [[DepthObservation]](repeating: [], count: windows.count)
         var completedFrames = 0
         let totalFrames = windows.count * ModelInput.framesPerWindow
+        let depthStepBase = backbone.count + (camera != nil ? 1 : 0)
         for window in windows.indices {
             observations[window].reserveCapacity(ModelInput.framesPerWindow)
             for index in 0..<ModelInput.framesPerWindow {
                 try Task.checkCancellation()
-                let progressStep = stages.count - 1 + completedFrames * ModelInput.framesPerWindow / max(totalFrames, 1)
+                let progressStep = depthStepBase + completedFrames * ModelInput.framesPerWindow / max(totalFrames, 1)
                 await progress(progressStep, total)
                 let features = try taps[window].map { try frameTap($0, index: index, side: side) }
                 let values = try predict(depth, with: depthModel, arrays: features, metrics: &metrics)
@@ -188,7 +199,7 @@ public actor ReconstructionEngine {
     /// Loads the preview models ahead of the first window.
     public func preload() throws {
         var time = Duration.zero
-        for stage in try loadStages() {
+        for stage in try loadStages().activeStages(predictingCameraPose: predictsCameraPose) {
             try Task.checkCancellation()
             _ = try load(stage, side: ModelInput.previewSide, time: &time)
         }
@@ -201,7 +212,7 @@ public actor ReconstructionEngine {
     public func prepare() async throws -> PreparationMetrics {
         if isPrepared, loadedSide == ModelInput.previewSide { return PreparationMetrics() }
         var metrics = PreparationMetrics()
-        for stage in try loadStages() {
+        for stage in try loadStages().activeStages(predictingCameraPose: predictsCameraPose) {
             try Task.checkCancellation()
             _ = try load(stage, side: ModelInput.previewSide, time: &metrics.loading)
         }
@@ -232,19 +243,20 @@ public actor ReconstructionEngine {
     private func pipelineModels(
         _ stages: [ModelStage], side: Int, windows: Int
     ) throws -> (models: [String: SharedModel], loading: Duration)? {
-        let alreadyResident = loadedSide == side && stages.allSatisfy { loaded[$0.name] != nil }
+        let active = stages.activeStages(predictingCameraPose: predictsCameraPose)
+        let alreadyResident = loadedSide == side && active.allSatisfy { loaded[$0.name] != nil }
         guard pipelinesWindows, windows > 1,
               alreadyResident || Self.availableMemory() > Self.reservedMemory else {
             return nil
         }
         var time = Duration.zero
         var models: [String: SharedModel] = [:]
-        for stage in stages {
+        for stage in active {
             try Task.checkCancellation()
             models[stage.name] = SharedModel(model: try load(stage, side: side, time: &time))
         }
         // `load` only keeps models while memory allows. Pipelining needs all of them at once.
-        guard loadedSide == side, stages.allSatisfy({ loaded[$0.name] != nil }) else { return nil }
+        guard loadedSide == side, active.allSatisfy({ loaded[$0.name] != nil }) else { return nil }
         return (models, time)
     }
 
@@ -260,9 +272,10 @@ public actor ReconstructionEngine {
         let started = ContinuousClock.now
         var metrics = InferenceMetrics(side: side, windows: windows.count)
         metrics.loading = loading
-        let backbone = stages.dropLast(2).count
-        let leading = min(max(1, stages.dropLast(2).prefix(while: \.usesNeuralEngine).count), backbone)
-        let perWindow = backbone + 1 + ModelInput.framesPerWindow
+        let backbone = stages.backboneStages.count
+        let leading = min(max(1, stages.backboneStages.prefix(while: \.usesNeuralEngine).count), backbone)
+        let cameraSteps = predictsCameraPose ? 1 : 0
+        let perWindow = backbone + cameraSteps + ModelInput.framesPerWindow
         let total = windows.count * perWindow
         let counter = PredictionCounter()
         let report: @Sendable () async -> Void = {
@@ -349,7 +362,7 @@ public actor ReconstructionEngine {
             var stageTimes: [String: Duration] = [:]
             var next = try imageTensor(frames, side: side)
             var taps: [MLMultiArray] = []
-            for (position, stage) in stages.dropLast(2).enumerated() {
+            for (position, stage) in stages.backboneStages.enumerated() {
                 try Task.checkCancellation()
                 let values = try await predict(stage, with: try model(stage, in: models), arrays: [next], timings: &stageTimes)
                 next = values[0]
@@ -357,12 +370,18 @@ public actor ReconstructionEngine {
                 if position + 1 == leading { events.yield(.leadingStagesDone) }
                 await report()
             }
-            guard taps.count == 4, let depth = stages.dropLast().last, let camera = stages.last else {
+            guard taps.count == 4, let depth = stages.depthStage else {
                 throw ReconstructionError.missingModels
             }
-            try Task.checkCancellation()
-            let pose = try await predict(camera, with: try model(camera, in: models), arrays: [taps[3]], timings: &stageTimes)[0]
-            await report()
+            let pose: MLMultiArray?
+            if predictsCameraPose {
+                guard let camera = stages.cameraStage else { throw ReconstructionError.missingModels }
+                try Task.checkCancellation()
+                pose = try await predict(camera, with: try model(camera, in: models), arrays: [taps[3]], timings: &stageTimes)[0]
+                await report()
+            } else {
+                pose = nil
+            }
             var observations: [DepthObservation] = []
             observations.reserveCapacity(ModelInput.framesPerWindow)
             for frame in 0..<ModelInput.framesPerWindow {
@@ -533,7 +552,7 @@ public actor ReconstructionEngine {
     }
 
     private func observation(
-        for frame: [UInt8], side: Int, index: Int, depth: MLMultiArray, confidence: MLMultiArray, pose: MLMultiArray
+        for frame: [UInt8], side: Int, index: Int, depth: MLMultiArray, confidence: MLMultiArray, pose: MLMultiArray?
     ) throws -> DepthObservation {
         try CoreMLInferenceHelpers.observation(
             for: frame, side: side, poseCount: ModelInput.framesPerWindow, poseIndex: index,

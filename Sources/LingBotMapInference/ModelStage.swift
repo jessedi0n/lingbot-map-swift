@@ -21,13 +21,24 @@ struct ModelStage: Decodable, Sendable {
             throw ReconstructionError.missingModels
         }
         let stages = try JSONDecoder().decode([Self].self, from: Data(contentsOf: url))
+        let hasCameraPose = stages.last?.name == "CameraPose"
+        let depthStage = hasCameraPose ? stages.dropLast().last : stages.last
         guard stages.first?.name == "ImageTokens",
-              stages.last?.name == "CameraPose",
-              stages.dropLast().last?.name == "DenseDepth",
+              depthStage?.name == "DenseDepth",
               stages.count(where: { $0.outputs.contains("tap") }) == 4 else {
             throw ReconstructionError.incompatibleModel("Reconstruction manifest")
         }
         return stages
+    }
+}
+
+extension [ModelStage] {
+    var cameraStage: ModelStage? { last?.name == "CameraPose" ? last : nil }
+    var depthStage: ModelStage? { cameraStage != nil ? dropLast().last : last }
+    var backboneStages: ArraySlice<ModelStage> { dropLast(cameraStage != nil ? 2 : 1) }
+
+    func activeStages(predictingCameraPose: Bool) -> [ModelStage] {
+        predictingCameraPose ? self : filter { $0.name != "CameraPose" }
     }
 }
 
