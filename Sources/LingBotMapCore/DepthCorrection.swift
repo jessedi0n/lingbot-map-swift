@@ -9,33 +9,48 @@ struct DepthCorrection: Sendable {
         var weight: Float = 1
     }
 
-    let side: Int
+    let size: FrameSize
     var scale: Float
     var shift: Float = 0
     /// Change in scale from the image center to its right and bottom edges.
     var tilt = SIMD2<Float>.zero
+
+    init(size: FrameSize, scale: Float, shift: Float = 0, tilt: SIMD2<Float> = .zero) {
+        self.size = size
+        self.scale = scale
+        self.shift = shift
+        self.tilt = tilt
+    }
+
+    init(side: Int, scale: Float, shift: Float = 0, tilt: SIMD2<Float> = .zero) {
+        self.init(size: FrameSize(square: side), scale: scale, shift: shift, tilt: tilt)
+    }
 
     func depth(_ predicted: Float, at pixel: Int) -> Float {
         predicted * (scale + simd_dot(tilt, offset(pixel))) + shift
     }
 
     func offset(_ pixel: Int) -> SIMD2<Float> {
-        let half = Float(side) / 2
-        return SIMD2(Float(pixel % side) / half - 1, Float(pixel / side) / half - 1)
+        SIMD2(Float(pixel % size.width) / (Float(size.width) / 2) - 1,
+              Float(pixel / size.width) / (Float(size.height) / 2) - 1)
     }
 
     /// Finds the scale and shift most samples agree on. Returns nil without a clear consensus.
     static func consensus(_ samples: [Sample], minimum: Int, side: Int) -> (correction: Self, inliers: Int)? {
+        consensus(samples, minimum: minimum, size: FrameSize(square: side))
+    }
+
+    static func consensus(_ samples: [Sample], minimum: Int, size: FrameSize) -> (correction: Self, inliers: Int)? {
         guard samples.count >= minimum else { return nil }
         let tolerance: Float = 0.06
         func support(_ candidate: Self) -> Int {
             samples.count { abs(candidate.scale * $0.predicted + candidate.shift - $0.metric) <= tolerance * $0.metric }
         }
         let ratios = samples.map { $0.metric / $0.predicted }.sorted()
-        var best = Self(side: side, scale: ratios[ratios.count / 2])
+        var best = Self(size: size, scale: ratios[ratios.count / 2])
         var inliers = support(best)
         for step in 1..<64 {
-            let candidate = Self(side: side, scale: ratios[step * ratios.count / 64])
+            let candidate = Self(size: size, scale: ratios[step * ratios.count / 64])
             let count = support(candidate)
             if count > inliers { (best, inliers) = (candidate, count) }
         }
@@ -51,7 +66,7 @@ struct DepthCorrection: Sendable {
             let first = samples[next()], second = samples[next()]
             guard abs(second.predicted - first.predicted) > 0.15 * typical else { continue }
             let scale = (second.metric - first.metric) / (second.predicted - first.predicted)
-            let candidate = Self(side: side, scale: scale, shift: first.metric - scale * first.predicted)
+            let candidate = Self(size: size, scale: scale, shift: first.metric - scale * first.predicted)
             guard scale > 0, abs(candidate.shift) < 0.6 * scale * typical else { continue }
             let count = support(candidate)
             if count >= required, count > inliers { (best, inliers) = (candidate, count) }

@@ -1,5 +1,6 @@
 import CoreVideo
 import Testing
+import simd
 @testable import LingBotMapCapture
 import LingBotMapCore
 
@@ -81,6 +82,83 @@ struct FrameSamplerTests {
         let frame = try #require(makeBuffer(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) { _, _ in 128 })
         let pixels = try await FrameSampler().sample(frame, side: ModelInput.detailSide)
         #expect(pixels.count == ModelInput.detailSide * ModelInput.detailSide * 4)
+    }
+
+    @Test func rectangularLandscapeAndPortraitKeepSensorEdges() async throws {
+        guard #available(iOS 26.0, macOS 26.0, *) else { return }
+        let buffer = try #require(makeBuffer(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) { x, y in
+            x < 80 ? (y < 240 ? 30 : 70) : (x >= 560 ? (y < 240 ? 160 : 210) : 120)
+        })
+        let landscape = FrameSize(width: 224, height: 168)
+        let portrait = FrameSize(width: 168, height: 224)
+        let sampler = FrameSampler()
+        let horizontal = try await sampler.sample(buffer, size: landscape)
+        let vertical = try await sampler.sample(buffer, orientation: .clockwise, size: portrait)
+        #expect(horizontal.count == landscape.pixelCount * 4)
+        #expect(vertical.count == portrait.pixelCount * 4)
+        #expect(horizontal[0] == 30 && horizontal[(landscape.width - 1) * 4] == 160)
+        #expect(vertical[0] == 70 && vertical[(portrait.width - 1) * 4] == 30)
+        #expect(vertical[(portrait.height - 1) * portrait.width * 4] == 210)
+    }
+
+    @Test func rectangularDepthAndIntrinsicsUseTheSameCrop() async throws {
+        guard #available(iOS 26.0, macOS 26.0, *) else { return }
+        let depth = try #require(makeDepthBuffer(width: 8, height: 6))
+        let landscape = FrameSize(width: 4, height: 3)
+        let portrait = FrameSize(width: 3, height: 4)
+        let sampler = FrameSampler()
+        let horizontal = try await sampler.sampleDepth(depth, size: landscape)
+        let vertical = try await sampler.sampleDepth(depth, orientation: .clockwise, size: portrait)
+        #expect(horizontal == [10, 12, 14, 16, 26, 28, 30, 32, 42, 44, 46, 48])
+        #expect(vertical == [42, 26, 10, 44, 28, 12, 46, 30, 14, 48, 32, 16])
+
+        var mapper = SceneMapper()
+        let matrix = simd_float3x3(columns: (SIMD3(8, 0, 0), SIMD3(0, 10, 0), SIMD3(4, 2, 1)))
+        let upright = mapper.place(cameraTransform: matrix_identity_float4x4, intrinsics: matrix,
+                                  imageSize: SIMD2(8, 6), rotationDegrees: 0, size: landscape)
+        let rotated = mapper.place(cameraTransform: matrix_identity_float4x4, intrinsics: matrix,
+                                  imageSize: SIMD2(8, 6), rotationDegrees: 90, size: portrait)
+        #expect(upright.intrinsics == SIMD4(4, 5, 1.75, 0.75))
+        #expect(rotated.intrinsics == SIMD4(5, 4, 1.25, 1.75))
+    }
+
+    @Test func narrowRectangularTargetCentersTheCrop() async throws {
+        guard #available(iOS 26.0, macOS 26.0, *) else { return }
+        let depth = try #require(makeDepthBuffer(width: 8, height: 4))
+        let size = FrameSize(width: 4, height: 3)
+        let samples = try await FrameSampler().sampleDepth(depth, size: size)
+        #expect(Array(samples.prefix(size.width)) == [3, 4, 5, 7])
+
+        var mapper = SceneMapper()
+        let intrinsics = simd_float3x3(columns: (SIMD3(8, 0, 0), SIMD3(0, 8, 0), SIMD3(3.5, 1.5, 1)))
+        let placement = mapper.place(cameraTransform: matrix_identity_float4x4, intrinsics: intrinsics,
+                                     imageSize: SIMD2(8, 4), rotationDegrees: 0, size: size)
+        #expect(simd_length(placement.intrinsics - SIMD4(6, 6, 1.5, 1)) < 1e-5)
+    }
+
+    @Test func replayFramesPreferWiderThenSharperRendition() throws {
+        func frame(_ size: FrameSize, value: UInt8, intrinsics: SIMD4<Float>) -> ScanFrame {
+            ScanFrame(id: 0, rgb: [UInt8](repeating: value, count: size.pixelCount * 4), size: size,
+                      transform: matrix_identity_float4x4, intrinsics: intrinsics)
+        }
+        let target = FrameSize(width: 8, height: 6)
+        // Equal square crops: crop the larger detail rendition instead of upsampling the preview.
+        let squarePreview = frame(FrameSize(square: 4), value: 10, intrinsics: SIMD4(4, 4, 1.5, 1.5))
+        let squareDetail = frame(FrameSize(square: 8), value: 200, intrinsics: SIMD4(8, 8, 3.5, 3.5))
+        let upscaled = try #require(FrameSampler.replayFrames([squareDetail], alternate: [squarePreview], size: target).first)
+        #expect(upscaled.size == target)
+        #expect(upscaled.rgb[0] == 200)
+        #expect(upscaled.intrinsics == target.croppingIntrinsics(squareDetail.intrinsics, from: SIMD2(8, 8)))
+        let downscaled = try #require(FrameSampler.replayFrames([squarePreview], alternate: [squareDetail], size: target).first)
+        #expect(downscaled.rgb[0] == 200)
+
+        // A rendition that already has the target aspect keeps its full field of view.
+        let widePreview = frame(FrameSize(width: 4, height: 3), value: 60, intrinsics: SIMD4(4, 4, 1.5, 1))
+        let wide = try #require(FrameSampler.replayFrames([squareDetail], alternate: [widePreview], size: target).first)
+        #expect(wide.rgb[0] == 60)
+        #expect(wide.intrinsics == SIMD4(8, 8, 3.5, 2.5))
+        let exact = frame(target, value: 90, intrinsics: SIMD4(8, 8, 3.5, 2.5))
+        #expect(try FrameSampler.replayFrames([squareDetail], alternate: [exact], size: target).first?.rgb == exact.rgb)
     }
 
     @Test func samplesDepthCenterCroppedRotatedAndMasked() async throws {

@@ -16,7 +16,7 @@ let package = Package(
         .target(name: "LingBotMapInference", dependencies: ["LingBotMapCore"]),
         .target(name: "LingBotMapCapture", dependencies: ["LingBotMapCore"]),
         .target(name: "LingBotMapRendering", dependencies: ["LingBotMapCore"]),
-        .executableTarget(name: "lingbot-replay", dependencies: ["LingBotMapCore", "LingBotMapInference"]),
+        .executableTarget(name: "lingbot-replay", dependencies: ["LingBotMapCapture", "LingBotMapCore", "LingBotMapInference"]),
         .testTarget(name: "LingBotMapCoreTests", dependencies: ["LingBotMapCore"]),
         .testTarget(name: "LingBotMapCaptureTests", dependencies: ["LingBotMapCapture"]),
         .testTarget(name: "LingBotMapInferenceTests", dependencies: ["LingBotMapInference"]),

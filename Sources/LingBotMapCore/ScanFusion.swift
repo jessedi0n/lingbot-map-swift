@@ -98,6 +98,13 @@ public actor ScanFusion {
         guard frames.count == ModelInput.framesPerWindow, depth.count == ModelInput.framesPerWindow else {
             throw ReconstructionError.unstableDepth
         }
+        guard zip(frames, depth).allSatisfy({ frame, observation in
+            frame.size == observation.size && frame.size.shortEdge > 0
+                && frame.rgb.count == frame.size.pixelCount * 4
+                && observation.rgb.count == frame.rgb.count
+                && observation.depth.count == frame.size.pixelCount
+                && observation.confidence.count == frame.size.pixelCount
+        }) else { throw ReconstructionError.invalidFrame }
         let started = ContinuousClock.now
         for frame in frames where images[frame.id] == nil { images[frame.id] = MatchImage(frame) }
         let window = try triangulate(frames: frames, depth: depth)
@@ -148,7 +155,8 @@ public actor ScanFusion {
         windowCount += 1
         let window = windowCount
         let pairs = zip(frames, depth).map { frame, depth in
-            (image: images[frame.id] ?? MatchImage(frame), depth: depth)
+            let cached = images[frame.id].flatMap { $0.frame.size == frame.size ? $0 : nil }
+            return (image: cached ?? MatchImage(frame), depth: depth)
         }
         let anchorsList = Self.parallelMap(pairs) { pair in
             DepthAnchors.find(in: pair.image, others: all.filter { $0.frame.id != pair.image.frame.id }, depth: pair.depth.depth)
@@ -156,21 +164,22 @@ public actor ScanFusion {
         try Task.checkCancellation()
         return zip(pairs, anchorsList).map { pair, anchors in
             DepthEstimate(image: pair.image, depth: pair.depth, window: window,
-                          correction: DepthCorrection(side: pair.depth.side, scale: 1), anchors: anchors, isAnchored: true)
+                          correction: DepthCorrection(size: pair.depth.size, scale: 1), anchors: anchors, isAnchored: true)
         }
     }
 
     private func register(_ window: [DepthEstimate]) -> Bool {
         var window = window
         // The three depth maps share one gauge, so their triangulated points vote together.
-        if let fit = DepthCorrection.consensus(window.flatMap(\.anchors), minimum: 40, side: window[0].side) {
+        if let fit = DepthCorrection.consensus(window.flatMap(\.anchors), minimum: 40, size: window[0].size) {
             for index in window.indices {
-                window[index].anchors = Self.inliers(window[index].anchors, of: fit.correction, tolerance: 0.15)
-                window[index].correction = fit.correction.refined(with: window[index].anchors)
+                let correction = DepthCorrection(size: window[index].size, scale: fit.correction.scale, shift: fit.correction.shift)
+                window[index].anchors = Self.inliers(window[index].anchors, of: correction, tolerance: 0.15)
+                window[index].correction = correction.refined(with: window[index].anchors)
             }
         } else if let (correction, isAnchored) = overlapCorrection(for: window) {
             for index in window.indices {
-                window[index].correction = correction
+                window[index].correction = DepthCorrection(size: window[index].size, scale: correction.scale, shift: correction.shift)
                 window[index].anchors = []
                 window[index].isAnchored = isAnchored
             }
@@ -180,7 +189,7 @@ public actor ScanFusion {
             // until a window with image detail can supply its metric scale.
             guard views.isEmpty else { return false }
             for index in window.indices {
-                window[index].correction = DepthCorrection(side: window[index].side, scale: scale)
+                window[index].correction = DepthCorrection(size: window[index].size, scale: scale)
                 window[index].anchors = []
                 window[index].isAnchored = false
             }
@@ -205,7 +214,7 @@ public actor ScanFusion {
             let samples = window.flatMap { view in
                 Self.neighbors(of: view, in: known).flatMap { view.samples(from: $0) }
             }
-            if let fit = DepthCorrection.consensus(samples, minimum: 80, side: window[0].side) { return (fit.correction, anchoredOnly) }
+            if let fit = DepthCorrection.consensus(samples, minimum: 80, size: window[0].size) { return (fit.correction, anchoredOnly) }
         }
         return nil
     }
@@ -233,7 +242,7 @@ public actor ScanFusion {
                 }
             }
         }
-        guard let fit = DepthCorrection.consensus(samples, minimum: 80, side: window[0].side)?.correction else {
+        guard let fit = DepthCorrection.consensus(samples, minimum: 80, size: window[0].size)?.correction else {
             // Without overlap there is no way to place them.
             let unplaced = Dictionary(grouping: views.filter { !$0.isAnchored }, by: \.window)
             deferred += unplaced.sorted { $0.key < $1.key }.map(\.value)
@@ -243,7 +252,7 @@ public actor ScanFusion {
         for index in views.indices where !views[index].isAnchored {
             let old = views[index].correction
             views[index].correction = DepthCorrection(
-                side: old.side, scale: old.scale * fit.scale, shift: old.shift * fit.scale + fit.shift, tilt: old.tilt * fit.scale
+                size: old.size, scale: old.scale * fit.scale, shift: old.shift * fit.scale + fit.shift, tilt: old.tilt * fit.scale
             )
             views[index].isAnchored = true
         }
@@ -376,10 +385,11 @@ public actor ScanFusion {
         var cells: [Cell: Voxel] = [:]
         var shown: Set<Int> = []
         for view in views.reversed() where shown.insert(view.frame.id).inserted {
-            let side = view.side
-            for row in stride(from: 2, to: side, by: 4) {
-                for column in stride(from: 2, to: side, by: 4) {
-                    let pixel = row * side + column
+            let size = view.size
+            let width = size.width, height = size.height
+            for row in stride(from: 2, to: height, by: 4) {
+                for column in stride(from: 2, to: width, by: 4) {
+                    let pixel = row * width + column
                     guard let distance = view.metricDepth(at: pixel), !view.isOnEdge(pixel) else { continue }
                     Self.add(view, pixel, distance, voxelSize: 0.025, to: &cells)
                 }
@@ -389,7 +399,9 @@ public actor ScanFusion {
     }
 
     private struct PreparedView: Sendable {
-        let side: Int
+        let size: FrameSize
+        var width: Int { size.width }
+        var height: Int { size.height }
         let transform: simd_float4x4
         let worldToCamera: simd_float4x4
         let intrinsics: SIMD4<Float>
@@ -401,27 +413,28 @@ public actor ScanFusion {
         let highConfDepth: [Float]
 
         init(_ view: DepthEstimate) {
-            let side = view.side
-            self.side = side
+            let size = view.size
+            let width = size.width, height = size.height
+            self.size = size
             self.transform = view.frame.transform
             self.worldToCamera = view.image.worldToCamera
             self.intrinsics = view.frame.intrinsics
-            let count = side * side
+            let count = size.pixelCount
             let scale = view.correction.scale
             let shift = view.correction.shift
             let tilt = view.correction.tilt
-            let half = Float(side) / 2
+            let half = Float(width) / 2
             let rawDepth = view.depth.depth
             let confidence = view.depth.confidence
-            let limit = 1 + 0.12 * Float(ModelInput.previewSide) / Float(side)
+            let limit = 1 + 0.12 * Float(ModelInput.previewSide) / Float(size.shortEdge)
 
             var corrected = [Float](repeating: 0, count: count)
             var validDepth = [Float](repeating: 0, count: count)
-            for row in 0..<side {
-                let offsetY = Float(row) / half - 1
+            for row in 0..<height {
+                let offsetY = Float(row) / (Float(height) / 2) - 1
                 let rowScale = scale + tilt.y * offsetY
-                let rowBase = row * side
-                for column in 0..<side {
+                let rowBase = row * width
+                for column in 0..<width {
                     let pixel = rowBase + column
                     let offsetX = Float(column) / half - 1
                     let distance = rawDepth[pixel] * (rowScale + tilt.x * offsetX) + shift
@@ -435,12 +448,12 @@ public actor ScanFusion {
 
             var edgeMask = [UInt8](repeating: 1, count: count)
             var highConf = [Float](repeating: 0, count: count)
-            for row in 1..<(side - 1) {
-                let rowBase = row * side
-                for column in 1..<(side - 1) {
+            for row in 1..<max(1, height - 1) {
+                let rowBase = row * width
+                for column in 1..<max(1, width - 1) {
                     let pixel = rowBase + column
                     let left = corrected[pixel - 1], right = corrected[pixel + 1]
-                    let above = corrected[pixel - side], below = corrected[pixel + side]
+                    let above = corrected[pixel - width], below = corrected[pixel + width]
                     let nearest = min(left, right, above, below)
                     let farthest = max(left, right, above, below)
                     if nearest > 0, farthest <= nearest * limit {
@@ -459,8 +472,8 @@ public actor ScanFusion {
 
         @inline(__always)
         func position(of pixel: Int, distance: Float) -> SIMD3<Float> {
-            let x = (Float(pixel % side) - intrinsics.z) / intrinsics.x * distance
-            let y = (Float(pixel / side) - intrinsics.w) / intrinsics.y * distance
+            let x = (Float(pixel % width) - intrinsics.z) / intrinsics.x * distance
+            let y = (Float(pixel / width) - intrinsics.w) / intrinsics.y * distance
             let world = transform * SIMD4(x, y, distance, 1)
             return SIMD3(world.x, world.y, world.z)
         }
@@ -471,9 +484,9 @@ public actor ScanFusion {
             guard camera.z > 0.15 else { return nil }
             let x = (camera.x / camera.z * intrinsics.x + intrinsics.z).rounded()
             let y = (camera.y / camera.z * intrinsics.y + intrinsics.w).rounded()
-            let last = Float(side - 1)
-            guard x >= 1, y >= 1, x < last, y < last else { return nil }
-            return (Int(y) * side + Int(x), camera.z)
+            let lastX = Float(width - 1), lastY = Float(height - 1)
+            guard x >= 1, y >= 1, x < lastX, y < lastY else { return nil }
+            return (Int(y) * width + Int(x), camera.z)
         }
     }
 
@@ -486,12 +499,13 @@ public actor ScanFusion {
         let perView = Self.parallelMap(Array(views.indices)) { index -> [(pixel: Int, agreed: Float)] in
             let view = prepared[index]
             let neighbors = neighborLists[index].map { prepared[$0] }
-            let side = view.side
+            let size = view.size
+            let width = size.width, height = size.height
             var accepted: [(pixel: Int, agreed: Float)] = []
-            accepted.reserveCapacity((side / 2) * (side / 2) / 2)
-            for row in stride(from: 1, to: side, by: 2) {
-                let rowBase = row * side
-                for column in stride(from: 1, to: side, by: 2) {
+            accepted.reserveCapacity((width / 2) * (height / 2) / 2)
+            for row in stride(from: 1, to: height, by: 2) {
+                let rowBase = row * width
+                for column in stride(from: 1, to: width, by: 2) {
                     let pixel = rowBase + column
                     let distance = view.depth[pixel]
                     guard distance > 0, view.edge[pixel] == 0,
@@ -507,7 +521,7 @@ public actor ScanFusion {
         cells.reserveCapacity(perView.reduce(0) { $0 + $1.count } / 4)
         for (index, accepted) in perView.enumerated() {
             let view = views[index]
-            let voxelSize: Float = view.side > ModelInput.previewSide ? 0.007 : 0.012
+            let voxelSize: Float = view.size.pixelCount > ModelInput.previewSize.pixelCount ? 0.007 : 0.012
             for (pixel, agreed) in accepted {
                 Self.add(view, pixel, agreed, voxelSize: voxelSize, to: &cells)
             }
@@ -539,9 +553,9 @@ public actor ScanFusion {
         let refined = Self.parallelMap(Array(estimates.indices)) { index -> (depth: [Float], grazing: [Float]) in
             let view = estimates[index]
             let input = filtered?[index] ?? TSDFVolume.filteredDepth(of: view)
-            let depth = DepthRefiner.refine(depth: input, rgb: view.depth.rgb, side: view.side, options: depthRefinement)
+            let depth = DepthRefiner.refine(depth: input, rgb: view.depth.rgb, size: view.size, options: depthRefinement)
             let grazing = depthRefinement.grazingAngleWeighting
-                ? DepthRefiner.grazingWeights(depth: depth, side: view.side, intrinsics: view.frame.intrinsics)
+                ? DepthRefiner.grazingWeights(depth: depth, size: view.size, intrinsics: view.frame.intrinsics)
                 : []
             return (depth, grazing)
         }
@@ -566,11 +580,12 @@ public actor ScanFusion {
         let result = Self.parallelMap(Array(views.indices)) { index -> [Float] in
             let view = prepared[index]
             let neighbors = neighborLists[index].map { prepared[$0] }
-            let side = view.side
-            var filtered = [Float](repeating: 0, count: side * side)
-            for row in stride(from: 1, to: side - 1, by: 2) {
-                let rowBase = row * side
-                for column in stride(from: 1, to: side - 1, by: 2) {
+            let size = view.size
+            let width = size.width, height = size.height
+            var filtered = [Float](repeating: 0, count: size.pixelCount)
+            for row in stride(from: 1, to: height - 1, by: 2) {
+                let rowBase = row * width
+                for column in stride(from: 1, to: width - 1, by: 2) {
                     let pixel = rowBase + column
                     let distance = view.depth[pixel]
                     guard distance > 0, view.edge[pixel] == 0,
@@ -578,15 +593,15 @@ public actor ScanFusion {
                     // Populate the 2x2 neighborhood using the consensus-validated surface.
                     filtered[pixel] = agreed
                     let right = pixel + 1
-                    if column + 1 < side - 1, view.depth[right] > 0, view.edge[right] == 0 {
+                    if column + 1 < width - 1, view.depth[right] > 0, view.edge[right] == 0 {
                         filtered[right] = view.depth[right] + (agreed - distance)
                     }
-                    let below = pixel + side
-                    if row + 1 < side - 1, view.depth[below] > 0, view.edge[below] == 0 {
+                    let below = pixel + width
+                    if row + 1 < height - 1, view.depth[below] > 0, view.edge[below] == 0 {
                         filtered[below] = view.depth[below] + (agreed - distance)
                     }
                     let diag = below + 1
-                    if row + 1 < side - 1, column + 1 < side - 1, view.depth[diag] > 0, view.edge[diag] == 0 {
+                    if row + 1 < height - 1, column + 1 < width - 1, view.depth[diag] > 0, view.edge[diag] == 0 {
                         filtered[diag] = view.depth[diag] + (agreed - distance)
                     }
                 }

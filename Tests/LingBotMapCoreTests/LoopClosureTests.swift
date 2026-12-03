@@ -245,7 +245,7 @@ import simd
 
     private static func disagreement(_ a: DepthEstimate, _ b: DepthEstimate) -> Float? {
         // The first and last synthetic true cameras coincide, so pixels correspond directly.
-        median(stride(from: 0, to: a.side * a.side, by: 13).compactMap { pixel in
+        median(stride(from: 0, to: a.size.pixelCount, by: 13).compactMap { pixel in
             guard let da = a.metricDepth(at: pixel), let db = b.metricDepth(at: pixel) else { return nil }
             return simd_distance(a.position(of: pixel, distance: da), b.position(of: pixel, distance: db))
         })

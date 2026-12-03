@@ -1,8 +1,14 @@
 import Foundation
+import LingBotMapCore
 
 /// Timing and memory of one `ReconstructionEngine.observe` call.
 public struct InferenceMetrics: Sendable {
-    public var side = 0
+    public var size = FrameSize(square: 0)
+    public var side: Int {
+        get { size.width }
+        set { size = FrameSize(square: newValue) }
+    }
+
     public var windows = 0
     /// Time spent loading models, including Neural Engine compilation.
     public var loading = Duration.zero
@@ -23,7 +29,8 @@ public struct InferenceMetrics: Sendable {
             .map { "\($0.key) \($0.value.formatted(.units(allowed: [.milliseconds])))" }
             .joined(separator: ", ")
         let wall = elapsed.map { ", pipelined in \($0.formatted(.units(allowed: [.milliseconds])))" } ?? ""
-        return "\(side) px × \(windows): loading \(loading.formatted(.units(allowed: [.milliseconds]))), "
+        let dimensions = size.isSquare ? "\(size.width) px" : size.description
+        return "\(dimensions) × \(windows): loading \(loading.formatted(.units(allowed: [.milliseconds]))), "
             + "prediction \(prediction.formatted(.units(allowed: [.milliseconds]))) (\(slowest))\(wall), "
             + "\(availableMemory / 1_048_576) MB free, thermal \(Self.thermalName(thermalState))"
     }

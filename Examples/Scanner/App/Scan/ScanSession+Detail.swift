@@ -32,8 +32,9 @@ extension ScanSession {
                 // The engine keeps at most two windows' attention features in memory, overlaps one
                 // window's Neural Engine stages with another's GPU stages, and hands over each window
                 // in order while later windows still run, so registration overlaps inference.
+                let size = try await engine.detailSize()
                 try await engine.observe(
-                    windows: windows.map { $0.map(\.rgb) }, side: ModelInput.detailSide
+                    windows: windows.map { $0.map(\.rgb) }, size: size
                 ) { [weak self] completed, total in
                     await self?.updateDetailProgress(Double(completed) / Double(max(total, 1)), id: id)
                 } onWindow: { index, observations in

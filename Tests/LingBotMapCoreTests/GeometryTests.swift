@@ -85,7 +85,11 @@ struct ScanRecordingTests {
                       transform: transform, intrinsics: SIMD4(200, 201, 111.5, 112.5))
         }
         let detail = preview.map { $0.resized(rgb: [UInt8](repeating: UInt8($0.id), count: 392 * 392 * 4), side: 392) }
-        let decoded = try ScanRecording(data: ScanRecording(preview: preview, detail: detail).data())
+        let data = try ScanRecording(preview: preview, detail: detail).data()
+        #expect(data.starts(with: Data("LINGBOT-SCAN 1\n".utf8)))
+        let decoded = try ScanRecording(data: data)
+        #expect(decoded.preview.map(\.size) == [ModelInput.previewSize, ModelInput.previewSize])
+        #expect(decoded.detail.map(\.size) == [ModelInput.detailSize, ModelInput.detailSize])
         #expect(decoded.preview.map(\.rgb) == preview.map(\.rgb))
         #expect(decoded.detail.map(\.rgb) == detail.map(\.rgb))
         #expect(decoded.detail[1].intrinsics == detail[1].intrinsics)
@@ -693,5 +697,40 @@ struct GroundTruthDepthTests {
             _ = try GroundTruthDepth(data: valid.dropLast(4))
         }
         #expect(!GroundTruthDepth(side: 2, depths: [[0, 0, 0, 0]]).hasValidDepth)
+    }
+}
+
+struct RectangularRecordingTests {
+    @Test func scanPreservesDistinctPreviewAndDetailShapes() throws {
+        let previewSize = FrameSize(width: 3, height: 4)
+        let detailSize = FrameSize(width: 8, height: 6)
+        func frame(_ size: FrameSize) -> ScanFrame {
+            ScanFrame(id: 7, rgb: (0..<(size.pixelCount * 4)).map(UInt8.init), size: size,
+                      transform: matrix_identity_float4x4, intrinsics: SIMD4(6, 8, 1, 2))
+        }
+        let preview = frame(previewSize), detail = frame(detailSize)
+        let bytes = try ScanRecording(preview: [preview], detail: [detail]).data()
+        #expect(bytes.starts(with: Data("LINGBOT-SCAN 2\n".utf8)))
+        let recording = try ScanRecording(data: bytes)
+        #expect(recording.preview.first?.id == 7)
+        #expect(recording.preview.first?.size == previewSize)
+        #expect(recording.detail.first?.size == detailSize)
+        #expect(recording.preview.first?.rgb == preview.rgb)
+        #expect(recording.detail.first?.rgb == detail.rgb)
+        #expect(recording.detail.first?.intrinsics == detail.intrinsics)
+        #expect(throws: ReconstructionError.invalidFrame) {
+            _ = try ScanRecording(data: bytes.dropLast())
+        }
+    }
+
+    @Test func depthPreservesRectangularRowsAndLegacyBytes() throws {
+        let rectangular = GroundTruthDepth(size: FrameSize(width: 3, height: 2), depths: [[1, 2, 3, 4, 5, 6]])
+        let encoded = try rectangular.data()
+        #expect(encoded.starts(with: Data("LINGBOT-DEPTH 2\n".utf8)))
+        #expect(try GroundTruthDepth(data: encoded) == rectangular)
+        let legacy = Data("LINGBOT-DEPTH 1\n".utf8) + Data([1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 128, 63])
+        let decoded = try GroundTruthDepth(data: legacy)
+        #expect(decoded == GroundTruthDepth(side: 1, depths: [[1]]))
+        #expect(try decoded.data() == legacy)
     }
 }

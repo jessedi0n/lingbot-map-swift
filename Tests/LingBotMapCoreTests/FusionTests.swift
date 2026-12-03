@@ -58,6 +58,12 @@ import simd
         #expect(report.isAccurate(coverage: 0.9), "\(report.summary)")
     }
 
+    @Test(arguments: [FrameSize(width: 224, height: 168), FrameSize(width: 168, height: 224)])
+    func rectangularRoomPreservesMetricGeometry(_ size: FrameSize) async {
+        let report = await Self.scan(Scene(), Self.cameras, windows: [0, 4, 2, 6], Self.drift, size: size)
+        #expect(report.isAccurate(coverage: 0.9), "\(size): \(report.summary)")
+    }
+
     @Test func poseJitter() async {
         let report = await Self.scan(Scene(), Self.cameras, windows: [0, 2, 4, 6], Self.drift, poseNoise: 0.003)
         #expect(report.offSurface < 0.08 && abs(report.bias) < 0.025 && report.coverage >= 0.85, "\(report.summary)")
@@ -241,20 +247,21 @@ import simd
 
         /// The model output for one window, distorted as given.
         func observations(_ window: [Int], _ distortion: Distortion, translations: [Float]? = nil) -> [DepthObservation] {
-            let side = ModelInput.previewSide
-            return window.enumerated().map { offset, id in
+            window.enumerated().map { offset, id in
                 let frame = frames[id]
+                let size = frame.size
+                let width = size.width
                 let depth = depths[id].enumerated().map { pixel, value -> Float in
                     if distortion.garbage {
                         // Arbitrary steps that no scale or shift can explain.
-                        return 0.5 + 2.5 * Float((pixel % side / 37 * 5 + pixel / side / 41 * 3 + offset) % 7) / 7
+                        return 0.5 + 2.5 * Float((pixel % width / 37 * 5 + pixel / width / 41 * 3 + offset) % 7) / 7
                     }
-                    let tilt = 1 + distortion.tilt * (Float(pixel % side) / 112 - 1)
+                    let tilt = 1 + distortion.tilt * (Float(pixel % width) / (Float(width) / 2) - 1)
                     return (value - distortion.shift) / distortion.scale * tilt
                 }
                 let factor = translations?[offset] ?? 1
                 return DepthObservation(
-                    rgb: frame.rgb, side: side, depth: depth, confidence: [Float](repeating: 3, count: side * side),
+                    rgb: frame.rgb, size: size, depth: depth, confidence: [Float](repeating: 3, count: size.pixelCount),
                     translation: frame.position * factor * distortion.translation / distortion.scale,
                     rotation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), fieldOfView: SIMD2(1, 1)
                 )
@@ -262,8 +269,11 @@ import simd
         }
     }
 
-    private static func render(_ scene: Scene, _ cameras: [simd_float4x4], poseNoise: Float = 0) -> Rendering {
-        let side = ModelInput.previewSide
+    private static func render(
+        _ scene: Scene, _ cameras: [simd_float4x4], poseNoise: Float = 0, size: FrameSize = ModelInput.previewSize
+    ) -> Rendering {
+        let width = size.width
+        let cx = Float(width - 1) / 2, cy = Float(size.height - 1) / 2
         var seed: UInt64 = 11
         func noise() -> Float {
             seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
@@ -271,11 +281,11 @@ import simd
         }
         var rendering = Rendering()
         for (id, camera) in cameras.enumerated() {
-            var rgb = [UInt8](repeating: 255, count: side * side * 4)
-            var depth = [Float](repeating: 0, count: side * side)
+            var rgb = [UInt8](repeating: 255, count: size.pixelCount * 4)
+            var depth = [Float](repeating: 0, count: size.pixelCount)
             var cells: Set<SIMD3<Int32>> = []
             for pixel in depth.indices {
-                let ray = camera * SIMD4((Float(pixel % side) - 111.5) / 210, (Float(pixel / side) - 111.5) / 210, 1, 0)
+                let ray = camera * SIMD4((Float(pixel % width) - cx) / 210, (Float(pixel / width) - cy) / 210, 1, 0)
                 let origin = camera.columns.3
                 var distance = ray.z > 0 ? (scene.back - origin.z) / ray.z : .infinity
                 if ray.x > 0 { distance = min(distance, (scene.right - origin.x) / ray.x) }
@@ -296,16 +306,16 @@ import simd
                 tracked = camera * simd_float4x4(simd_quatf(ix: noise() * poseNoise / 3, iy: noise() * poseNoise / 3, iz: 0, r: 1).normalized)
                 tracked.columns.3 = camera.columns.3 + SIMD4(noise(), noise(), noise(), 0) * poseNoise
             }
-            rendering.frames.append(ScanFrame(id: id, rgb: rgb, transform: tracked, intrinsics: SIMD4<Float>(210, 210, 111.5, 111.5)))
+            rendering.frames.append(ScanFrame(id: id, rgb: rgb, size: size, transform: tracked, intrinsics: SIMD4<Float>(210, 210, cx, cy)))
         }
         return rendering
     }
 
     private static func scan(
         _ scene: Scene, _ cameras: [simd_float4x4], windows: [Int], _ distortions: [Distortion],
-        poseNoise: Float = 0, translations: [Float]? = nil
+        poseNoise: Float = 0, translations: [Float]? = nil, size: FrameSize = ModelInput.previewSize
     ) async -> Report {
-        let rendering = render(scene, cameras, poseNoise: poseNoise)
+        let rendering = render(scene, cameras, poseNoise: poseNoise, size: size)
         let truth = windows.reduce(into: Set<SIMD3<Int32>>()) { truth, start in
             for id in start..<(start + 3) { truth.formUnion(rendering.cells[id]) }
         }

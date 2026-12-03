@@ -5,15 +5,23 @@ import Foundation
 /// The file format matches `scripts/arkitscenes_to_lingbotscan.py` and `lingbot-replay`:
 /// `"LINGBOT-DEPTH 1\n"`, little-endian `UInt32` `side`, little-endian `UInt32` `count`,
 /// followed by `count * side * side` little-endian `Float32` depths in meters (`0` = invalid).
+/// Version 2 stores width, height, and count as little-endian `UInt32` values before the same payload.
 public struct GroundTruthDepth: Sendable, Equatable {
     public static let defaultSide = 192
     private static let magic = Data("LINGBOT-DEPTH 1\n".utf8)
 
-    public let side: Int
+    private static let rectangularMagic = Data("LINGBOT-DEPTH 2\n".utf8)
+
+    public let size: FrameSize
+    public var side: Int { size.width }
     public var depths: [[Float]]
 
     public init(side: Int = defaultSide, depths: [[Float]] = []) {
-        self.side = side
+        self.init(size: FrameSize(square: side), depths: depths)
+    }
+
+    public init(size: FrameSize, depths: [[Float]] = []) {
+        self.size = size
         self.depths = depths
     }
 
@@ -23,13 +31,16 @@ public struct GroundTruthDepth: Sendable, Equatable {
     }
 
     public func data() throws -> Data {
-        guard side > 0, side <= 8_192 else { throw ReconstructionError.invalidFrame }
-        let pixels = side * side
+        guard size.shortEdge > 0, max(size.width, size.height) <= 8_192 else { throw ReconstructionError.invalidFrame }
+        let pixels = size.pixelCount
         guard depths.allSatisfy({ $0.count == pixels }) else { throw ReconstructionError.invalidFrame }
         var data = Data()
         data.reserveCapacity(Self.magic.count + 8 + depths.count * pixels * 4)
-        data.append(Self.magic)
-        withUnsafeBytes(of: UInt32(side).littleEndian) { data.append(contentsOf: $0) }
+        data.append(size.isSquare ? Self.magic : Self.rectangularMagic)
+        withUnsafeBytes(of: UInt32(size.width).littleEndian) { data.append(contentsOf: $0) }
+        if !size.isSquare {
+            withUnsafeBytes(of: UInt32(size.height).littleEndian) { data.append(contentsOf: $0) }
+        }
         withUnsafeBytes(of: UInt32(depths.count).littleEndian) { data.append(contentsOf: $0) }
         for view in depths {
             for value in view {
@@ -41,7 +52,9 @@ public struct GroundTruthDepth: Sendable, Equatable {
     }
 
     public init(data: Data) throws {
-        guard data.starts(with: Self.magic), data.count >= Self.magic.count + 8 else {
+        let rectangular = data.starts(with: Self.rectangularMagic)
+        guard rectangular || data.starts(with: Self.magic),
+              data.count >= Self.magic.count + (rectangular ? 12 : 8) else {
             throw ReconstructionError.invalidFrame
         }
         var offset = data.startIndex + Self.magic.count
@@ -51,13 +64,14 @@ public struct GroundTruthDepth: Sendable, Equatable {
                 $0.loadUnaligned(as: UInt32.self)
             }))
         }
-        let side = readUInt32()
+        let width = readUInt32()
+        let size = FrameSize(width: width, height: rectangular ? readUInt32() : width)
         let count = readUInt32()
-        guard side > 0, side <= 8_192, count >= 0 else { throw ReconstructionError.invalidFrame }
-        let (pixels, overflow1) = side.multipliedReportingOverflow(by: side)
+        guard size.shortEdge > 0, max(size.width, size.height) <= 8_192 else { throw ReconstructionError.invalidFrame }
+        let pixels = size.pixelCount
         let (totalFloats, overflow2) = count.multipliedReportingOverflow(by: pixels)
         let (payloadBytes, overflow3) = totalFloats.multipliedReportingOverflow(by: 4)
-        guard !overflow1, !overflow2, !overflow3, data.endIndex - offset == payloadBytes else {
+        guard !overflow2, !overflow3, data.endIndex - offset == payloadBytes else {
             throw ReconstructionError.invalidFrame
         }
         let depths = (0..<count).map { view in
@@ -68,6 +82,6 @@ public struct GroundTruthDepth: Sendable, Equatable {
                 }
             }
         }
-        self.init(side: side, depths: depths)
+        self.init(size: size, depths: depths)
     }
 }

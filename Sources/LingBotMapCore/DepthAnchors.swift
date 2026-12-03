@@ -29,7 +29,7 @@ struct MatchImage: Sendable {
     }
 
     func replacingTransform(_ transform: simd_float4x4) -> Self {
-        Self(frame: ScanFrame(id: frame.id, rgb: frame.rgb, side: frame.side,
+        Self(frame: ScanFrame(id: frame.id, rgb: frame.rgb, size: frame.size,
                               transform: transform, intrinsics: frame.intrinsics), gray: gray)
     }
 }
@@ -41,10 +41,12 @@ enum DepthAnchors {
     private static let patch = 49
 
     static func find(in image: MatchImage, others: [MatchImage], depth: [Float]) -> [DepthCorrection.Sample] {
-        let side = image.frame.side
-        let cell = side / 40
+        let size = image.frame.size
+        let width = size.width
+        let cellWidth = width / 40, cellHeight = size.height / 40
+        guard cellWidth > 0, cellHeight > 0, depth.count == size.pixelCount else { return [] }
         // Keep the same depth search step in pixels at every input size.
-        let candidates = 96 * side / ModelInput.previewSide
+        let candidates = max(5, 96 * size.shortEdge / ModelInput.previewSide)
         // Prefer enough parallax, then similar viewpoints.
         let views = others.filter { other in
             let baseline = simd_distance(other.frame.position, image.frame.position)
@@ -66,14 +68,15 @@ enum DepthAnchors {
         image.gray.withUnsafeBufferPointer { gray in
             for cellY in 1..<39 {
                 for cellX in 1..<39 {
-                    guard let pixel = detail(in: gray, x: cellX * cell, y: cellY * cell, size: cell, side: side) else { continue }
-                    let x = pixel % side, y = pixel / side
+                    guard let pixel = detail(in: gray, x: cellX * cellWidth, y: cellY * cellHeight,
+                                             cellWidth: cellWidth, cellHeight: cellHeight, size: size) else { continue }
+                    let x = pixel % width, y = pixel / width
                     let predicted = depth[pixel]
                     guard predicted.isFinite, predicted > 0,
-                          let referenceSum = normalize(gray, x: x, y: y, side: side, into: &reference) else { continue }
+                          let referenceSum = normalize(gray, x: x, y: y, width: width, into: &reference) else { continue }
                     let slope = SIMD2(
                         min(max((depth[pixel + 2] - depth[pixel - 2]) / (4 * predicted), -0.05), 0.05),
-                        min(max((depth[pixel + 2 * side] - depth[pixel - 2 * side]) / (4 * predicted), -0.05), 0.05)
+                        min(max((depth[pixel + 2 * width] - depth[pixel - 2 * width]) / (4 * predicted), -0.05), 0.05)
                     )
                     let ray = SIMD4((Float(x) - intrinsics.z) / intrinsics.x, (Float(y) - intrinsics.w) / intrinsics.y, 1, 0)
                     let rayX = SIMD4((ray.x + 1 / intrinsics.x) * (1 + slope.x), ray.y * (1 + slope.x), 1 + slope.x, 0)
@@ -96,7 +99,7 @@ enum DepthAnchors {
                                     // Strongly stretched patches can match anything.
                                     let area = across.x * down.y - across.y * down.x
                                     guard (0.4...2.5).contains(area),
-                                          let value = correlate(ref, referenceSum: referenceSum, with: other, at: center, across, down, side: side) else { continue }
+                                          let value = correlate(ref, referenceSum: referenceSum, with: other, at: center, across, down, size: view.frame.size) else { continue }
                                     scores[index] += value
                                     used[index] += 1
                                 }
@@ -136,13 +139,16 @@ enum DepthAnchors {
         return Float(best) + 0.5 * (score(best - 1) - score(best + 1)) / curvature
     }
 
-    private static func detail(in gray: UnsafeBufferPointer<Float>, x: Int, y: Int, size: Int, side: Int) -> Int? {
+    private static func detail(in gray: UnsafeBufferPointer<Float>, x: Int, y: Int, cellWidth: Int, cellHeight: Int, size: FrameSize) -> Int? {
         var strongest: Float = 10
         var pixel: Int?
-        for row in y..<(y + size) {
-            for column in x..<(x + size) {
-                let index = row * side + column
-                let gradient = abs(gray[index + 1] - gray[index - 1]) + abs(gray[index + side] - gray[index - side])
+        let top = max(y, radius), bottom = min(y + cellHeight, size.height - radius)
+        let left = max(x, radius), right = min(x + cellWidth, size.width - radius)
+        guard top < bottom, left < right else { return nil }
+        for row in top..<bottom {
+            for column in left..<right {
+                let index = row * size.width + column
+                let gradient = abs(gray[index + 1] - gray[index - 1]) + abs(gray[index + size.width] - gray[index - size.width])
                 if gradient > strongest { (strongest, pixel) = (gradient, index) }
             }
         }
@@ -157,10 +163,10 @@ enum DepthAnchors {
         return SIMD2(point.x / point.z * intrinsics.x + intrinsics.z, point.y / point.z * intrinsics.y + intrinsics.w)
     }
 
-    private static func normalize(_ gray: UnsafeBufferPointer<Float>, x: Int, y: Int, side: Int, into values: inout [Float]) -> Double? {
+    private static func normalize(_ gray: UnsafeBufferPointer<Float>, x: Int, y: Int, width: Int, into values: inout [Float]) -> Double? {
         var index = 0
         for row in (y - radius)...(y + radius) {
-            let rowBase = row * side
+            let rowBase = row * width
             for column in (x - radius)...(x + radius) {
                 values[index] = gray[rowBase + column]
                 index += 1
@@ -190,27 +196,26 @@ enum DepthAnchors {
 
     private static func correlate(
         _ reference: UnsafeBufferPointer<Float>, referenceSum: Double, with gray: UnsafeBufferPointer<Float>,
-        at center: SIMD2<Float>, _ across: SIMD2<Float>, _ down: SIMD2<Float>, side: Int
+        at center: SIMD2<Float>, _ across: SIMD2<Float>, _ down: SIMD2<Float>, size: FrameSize
     ) -> Float? {
         let reach = Float(radius) * (abs(across) + abs(down))
-        let last = Float(side - 2)
+        let maxX = size.width - 2, maxY = size.height - 2
         guard center.x - reach.x >= 0, center.y - reach.y >= 0,
-              center.x + reach.x < last, center.y + reach.y < last else { return nil }
+              center.x + reach.x < Float(maxX), center.y + reach.y < Float(maxY) else { return nil }
         var sumW = 0.0
         var sumW2 = 0.0
         var dotRW = 0.0
         var index = 0
-        let maxIndex = side - 2
         let rowOffset = Float(radius) * across
         for row in -radius...radius {
             var point = center + Float(row) * down - rowOffset
             for _ in -radius...radius {
-                let x = min(max(Int(point.x), 0), maxIndex)
-                let y = min(max(Int(point.y), 0), maxIndex)
+                let x = min(max(Int(point.x), 0), maxX)
+                let y = min(max(Int(point.y), 0), maxY)
                 let u = point.x - Float(x), v = point.y - Float(y)
-                let base = y * side + x
+                let base = y * size.width + x
                 let top = gray[base] * (1 - u) + gray[base + 1] * u
-                let bottom = gray[base + side] * (1 - u) + gray[base + side + 1] * u
+                let bottom = gray[base + size.width] * (1 - u) + gray[base + size.width + 1] * u
                 let value = Double(top * (1 - v) + bottom * v)
                 sumW += value
                 sumW2 += value * value

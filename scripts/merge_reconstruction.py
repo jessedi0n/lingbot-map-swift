@@ -10,7 +10,6 @@ Also supports legacy `--preview` + `--detail` merges for stateless 224/392 px ex
 
 import argparse
 import json
-import shutil
 from pathlib import Path
 
 from coremltools.models.utils import MultiFunctionDescriptor, save_multifunction
@@ -39,7 +38,15 @@ for name in names:
     descriptor.default_function_name = primary_fn
     save_multifunction(descriptor, str(args.output / name))
 
-shutil.copy(args.detail / "ReconstructionStages.json", args.output / "ReconstructionStages.json")
+detail_stages = json.loads((args.detail / "ReconstructionStages.json").read_text())
+detail_input = detail_stages[0].pop("inputSize", {"width": 392, "height": 392})
+detail_stages[0]["detailSize"] = detail_input
+if args.preview:
+    preview_stages = json.loads((args.preview / "ReconstructionStages.json").read_text())
+    detail_stages[0]["inputSize"] = preview_stages[0].get("inputSize", {"width": 224, "height": 224})
+else:
+    detail_stages[0]["streamingDefault"] = True
+(args.output / "ReconstructionStages.json").write_text(json.dumps(detail_stages, indent=2) + "\n")
 if args.stream:
     manifest = json.loads((args.stream / "StreamingStages.json").read_text())
     manifest["functionName"] = primary_fn

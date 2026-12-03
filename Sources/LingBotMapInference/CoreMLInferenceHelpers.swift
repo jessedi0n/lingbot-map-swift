@@ -7,14 +7,17 @@ import simd
 /// Shared Core ML tensor conversion, pose/depth validation, and memory helpers
 /// used by both `ReconstructionEngine` and `StreamingReconstructionEngine`.
 enum CoreMLInferenceHelpers {
-    static func imageTensor(_ frames: [[UInt8]], side: Int) throws -> MLMultiArray {
-        let n = NSNumber(value: side)
-        let tensor = try MLMultiArray(shape: [NSNumber(value: frames.count), 3, n, n], dataType: .float32)
+    static func imageTensor(_ frames: [[UInt8]], size: FrameSize) throws -> MLMultiArray {
+        let width = size.width, height = size.height
+        guard size.shortEdge > 0, !frames.isEmpty, frames.allSatisfy({ $0.count == size.pixelCount * 4 }) else {
+            throw ReconstructionError.invalidFrame
+        }
+        let tensor = try MLMultiArray(shape: [NSNumber(value: frames.count), 3, NSNumber(value: height), NSNumber(value: width)], dataType: .float32)
         let inv255: Float = 1 / 255
-        let pixelCount = side * side
+        let pixelCount = size.pixelCount
         tensor.withUnsafeMutableBufferPointer(ofType: Float.self) { values, strides in
             let s0 = strides[0], s1 = strides[1], s2 = strides[2], s3 = strides[3]
-            if let dst = values.baseAddress, s3 == 1, s2 == side {
+            if let dst = values.baseAddress, s3 == 1, s2 == width {
                 for (frameIndex, rgba) in frames.enumerated() {
                     let base = dst.advanced(by: frameIndex * s0)
                     let rDst = base
@@ -33,10 +36,10 @@ enum CoreMLInferenceHelpers {
                 for (frameIndex, rgba) in frames.enumerated() {
                     rgba.withUnsafeBufferPointer { src in
                         let frameBase = frameIndex * s0
-                        for row in 0..<side {
+                        for row in 0..<height {
                             let rowBase = frameBase + row * s2
-                            for column in 0..<side {
-                                let pixel = (row * side + column) * 4
+                            for column in 0..<width {
+                                let pixel = (row * width + column) * 4
                                 let output = rowBase + column * s3
                                 values[output] = Float(src[pixel]) * inv255
                                 values[output + s1] = Float(src[pixel + 1]) * inv255
@@ -52,7 +55,7 @@ enum CoreMLInferenceHelpers {
 
     static func observation(
         for frame: [UInt8],
-        side: Int,
+        size: FrameSize,
         poseCount: Int,
         poseIndex: Int,
         depth: MLMultiArray,
@@ -60,8 +63,8 @@ enum CoreMLInferenceHelpers {
         pose: MLMultiArray?,
         modelLabel: String
     ) throws -> DepthObservation {
-        guard depth.shape.map(\.intValue) == [1, 1, side, side, 1],
-              confidence.shape.map(\.intValue) == [1, 1, side, side],
+        guard depth.shape.map(\.intValue) == [1, 1, size.height, size.width, 1],
+              confidence.shape.map(\.intValue) == [1, 1, size.height, size.width],
               depth.dataType == .float32, confidence.dataType == .float32 else {
             throw ReconstructionError.incompatibleModel(modelLabel)
         }
@@ -86,19 +89,19 @@ enum CoreMLInferenceHelpers {
             rotation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             fieldOfView = .zero
         }
-        let depthValues = depthPixels(depth, side: side)
-        let confidenceValues = depthPixels(confidence, side: side)
+        let depthValues = depthPixels(depth, size: size)
+        let confidenceValues = depthPixels(confidence, size: size)
         if pose == nil {
             var validCount = 0
             for (d, c) in zip(depthValues, confidenceValues) {
                 guard d.isFinite, c.isFinite else { throw ReconstructionError.invalidGeometry }
                 if d > 0.01, c > 0 { validCount += 1 }
             }
-            guard validCount >= side else { throw ReconstructionError.invalidGeometry }
+            guard validCount >= size.shortEdge else { throw ReconstructionError.invalidGeometry }
         }
         return DepthObservation(
             rgb: frame,
-            side: side,
+            size: size,
             depth: depthValues,
             confidence: confidenceValues,
             translation: translation,
@@ -107,26 +110,27 @@ enum CoreMLInferenceHelpers {
         )
     }
 
-    static func depthPixels(_ array: MLMultiArray, side: Int) -> [Float] {
+    static func depthPixels(_ array: MLMultiArray, size: FrameSize) -> [Float] {
+        let width = size.width, height = size.height
         let strides = array.strides.map(\.intValue)
         return array.withUnsafeBufferPointer(ofType: Float.self) { values in
-            var pixels = [Float](repeating: 0, count: side * side)
+            var pixels = [Float](repeating: 0, count: size.pixelCount)
             if let src = values.baseAddress, strides[3] == 1 {
                 pixels.withUnsafeMutableBufferPointer { dst in
                     guard let dstBase = dst.baseAddress else { return }
-                    if strides[2] == side {
-                        dstBase.update(from: src, count: side * side)
+                    if strides[2] == width {
+                        dstBase.update(from: src, count: size.pixelCount)
                     } else {
-                        for row in 0..<side {
-                            dstBase.advanced(by: row * side).update(from: src.advanced(by: row * strides[2]), count: side)
+                        for row in 0..<height {
+                            dstBase.advanced(by: row * width).update(from: src.advanced(by: row * strides[2]), count: width)
                         }
                     }
                 }
                 return pixels
             }
-            for row in 0..<side {
-                for column in 0..<side {
-                    pixels[row * side + column] = values[row * strides[2] + column * strides[3]]
+            for row in 0..<height {
+                for column in 0..<width {
+                    pixels[row * width + column] = values[row * strides[2] + column * strides[3]]
                 }
             }
             return pixels

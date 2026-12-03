@@ -42,6 +42,29 @@ class ExportDatasetTests(unittest.TestCase):
                 self.assertEqual(image.size, (4, 4))
                 self.assertEqual(image.getpixel((0, 0)), (12, 34, 56))
 
+    def test_rectangular_recording_keeps_width_and_height(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            header = {"views": [{
+                "id": 0,
+                "transform": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+                "intrinsics": [2, 2, 0.5, 0], "detailIntrinsics": [4, 4, 1.5, 1],
+                "previewSize": {"width": 2, "height": 1}, "detailSize": {"width": 4, "height": 3},
+            }]}
+            metadata = json.dumps(header).encode()
+            preview = bytes([0, 0, 0, 255] * 2)
+            detail = bytes([12, 34, 56, 255] * 11 + [200, 100, 50, 255])
+            (root / "input.lingbotscan").write_bytes(
+                b"LINGBOT-SCAN 2\n" + struct.pack("<I", len(metadata)) + metadata + preview + detail
+            )
+            output = root / "dataset"
+            self.assertEqual(exporter.export_recording(root / "input.lingbotscan", output), 1)
+            frame = json.loads((output / "transforms.json").read_text())["frames"][0]
+            self.assertEqual((frame["w"], frame["h"]), (4, 3))
+            with Image.open(output / frame["file_path"]) as image:
+                self.assertEqual(image.size, (4, 3))
+                self.assertEqual(image.getpixel((3, 2)), (200, 100, 50))
+
     def test_truncated_recording_leaves_no_output(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

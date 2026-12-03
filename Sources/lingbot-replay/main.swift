@@ -4,6 +4,7 @@
 //     swift run -c release lingbot-replay Scan.lingbotscan --models Examples/Scanner/App/LingBotMapV1
 import CoreML
 import Foundation
+import LingBotMapCapture
 import LingBotMapCore
 import LingBotMapInference
 
@@ -229,9 +230,9 @@ if options.streaming {
         try await streamEngine.preload()
         print("Streaming preload: \(preloadStart.duration(to: .now))")
     }
-    let side = try await streamEngine.inputSide()
-    let views = side == ModelInput.detailSide ? recording.detail : recording.preview
-    print("\(views.count) views @ \(side) px (streaming single-frame MLState)")
+    let size = try await streamEngine.inputSize()
+    let views = try FrameSampler.replayFrames(recording.preview, alternate: recording.detail, size: size)
+    print("\(views.count) views @ \(size) (streaming single-frame MLState)")
     let streamStart = ContinuousClock.now
     var observations: [DepthObservation] = []
     observations.reserveCapacity(views.count)
@@ -260,15 +261,14 @@ if options.streaming {
         return FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) ? url : nil
     }()
     let groundTruth = try truthURL.map { try GroundTruth(url: $0) }
-    let truthDepth = groundTruth.map { GroundTruthDepth(side: $0.side, depths: $0.depths) }
     let truth = groundTruth.map { $0.points(views: recording.detail) }
     report("Streaming registration", await fusion.diagnostics())
-    if options.loopClosure { await reportLoopClosure(fusion, frames: views, truth: truthDepth) }
+    if options.loopClosure { await reportLoopClosure(fusion, frames: views, truth: groundTruth?.aligned(to: views, reference: recording.detail)) }
     let cloud = try await fusion.refine()
     report("Streaming after refinement", await fusion.diagnostics())
     if let truth, let groundTruth {
         print("Streaming \(SurfaceComparison(reconstruction: cloud.points.map(\.position), truth: truth).summary)")
-        print("Streaming \(DepthComparison(await fusion.diagnostics(includeDepth: true), truth: groundTruth, side: side).summary)")
+        print("Streaming \(DepthComparison(await fusion.diagnostics(includeDepth: true), truth: groundTruth, views: views, reference: recording.detail).summary)")
     }
     print("\n\(cloud.points.count) points")
     if options.mesh {
@@ -297,21 +297,25 @@ if options.computePlan {
     let cuLabel = options.computeUnits == .cpuAndGPU ? "cpuAndGPU" : "all"
     if hasStreaming {
         let streamEngine = StreamingReconstructionEngine(models: .directory(compiledDir), computeUnits: options.computeUnits)
-        print("\nMLComputePlan (streaming 224 px, computeUnits=\(cuLabel)):")
+        let size = try await streamEngine.inputSize()
+        print("\nMLComputePlan (streaming \(size), computeUnits=\(cuLabel)):")
         for stage in try await streamEngine.computePlan() {
             print("  \(stage.summary)")
         }
         if !options.skipDetail {
-            print("\nMLComputePlan (detail 392 px, computeUnits=\(cuLabel)):")
-            for stage in try await engine.computePlan(side: ModelInput.detailSide) {
+            let size = try await engine.detailSize()
+            print("\nMLComputePlan (detail \(size), computeUnits=\(cuLabel)):")
+            for stage in try await engine.computePlan(size: size) {
                 print("  \(stage.summary)")
             }
         }
     } else {
-        let sides = options.skipDetail ? [ModelInput.previewSide] : [ModelInput.previewSide, ModelInput.detailSide]
-        for side in sides {
-            print("\nMLComputePlan (\(side) px, computeUnits=\(cuLabel)):")
-            for stage in try await engine.computePlan(side: side) {
+        let previewSize = try await engine.previewSize()
+        let detailSize = options.skipDetail ? previewSize : try await engine.detailSize()
+        let sizes = previewSize == detailSize ? [previewSize] : [previewSize, detailSize]
+        for size in sizes {
+            print("\nMLComputePlan (\(size), computeUnits=\(cuLabel)):")
+            for stage in try await engine.computePlan(size: size) {
                 print("  \(stage.summary)")
             }
         }
@@ -329,18 +333,22 @@ let truthURL = options.groundTruth ?? {
 let groundTruth = try truthURL.map { try GroundTruth(url: $0) }
 let truth = groundTruth.map { $0.points(views: recording.detail) }
 
-func evaluate(_ title: String, _ cloud: PointCloud, _ fusion: ScanFusion, side: Int) async {
+func evaluate(_ title: String, _ cloud: PointCloud, _ fusion: ScanFusion, views: [ScanFrame]) async {
     guard let truth, let groundTruth else { return }
     print("\(title) \(SurfaceComparison(reconstruction: cloud.points.map(\.position), truth: truth).summary)")
-    print("\(title) \(DepthComparison(await fusion.diagnostics(includeDepth: true), truth: groundTruth, side: side).summary)")
+    print("\(title) \(DepthComparison(await fusion.diagnostics(includeDepth: true), truth: groundTruth, views: views, reference: recording.detail).summary)")
 }
 print("\(recording.preview.count) views")
 
-// Live preview: stream 1 frame at a time via MLState when available; otherwise run 3-view windows.
+// Live preview: stream one frame at a time when available, otherwise run three-view windows.
 let preview = ScanFusion()
-let previewWindows = options.disjointPreview ? FrameWindows.disjoint(recording.preview) : FrameWindows.covering(recording.preview)
-let previewStarted = ContinuousClock.now
 let realtimeRuns = (options.realtime.map { [$0] } ?? []) + options.realtimeConfigs
+let streamEngine = hasStreaming && realtimeRuns.isEmpty && !options.disjointPreview
+    ? StreamingReconstructionEngine(models: .directory(compiledDir), computeUnits: options.computeUnits) : nil
+let previewSize = if let streamEngine { try await streamEngine.inputSize() } else { try await engine.previewSize() }
+let previewFrames = try FrameSampler.replayFrames(recording.preview, alternate: recording.detail, size: previewSize)
+let previewWindows = options.disjointPreview ? FrameWindows.disjoint(previewFrames) : FrameWindows.covering(previewFrames)
+let previewStarted = ContinuousClock.now
 /// Model output per window, so the realtime simulations reuse windows they share with the full preview.
 var previewDepth: [[Int]: [DepthObservation]] = [:]
 @MainActor func observePreview(_ window: [ScanFrame]) async throws -> [DepthObservation] {
@@ -349,24 +357,23 @@ var previewDepth: [[Int]: [DepthObservation]] = [:]
     if !realtimeRuns.isEmpty { previewDepth[window.map(\.id)] = depth }
     return depth
 }
-if hasStreaming && realtimeRuns.isEmpty && !options.disjointPreview {
-    let streamEngine = StreamingReconstructionEngine(models: .directory(compiledDir), computeUnits: options.computeUnits)
+if let streamEngine {
     if options.prepare {
         let prep = try await streamEngine.prepare()
         print("Streaming prepare: \(prep.summary) (total \(prep.total))")
     }
     var streamed: [DepthObservation] = []
-    streamed.reserveCapacity(recording.preview.count)
-    for (index, view) in recording.preview.enumerated() {
+    streamed.reserveCapacity(previewFrames.count)
+    for (index, view) in previewFrames.enumerated() {
         let obs = try await streamEngine.observe(frame: view.rgb)
         streamed.append(obs)
-        if index < 3 || index == recording.preview.count - 1 {
+        if index < 3 || index == previewFrames.count - 1 {
             print("Stream frame \(view.id): \(await streamEngine.lastMetrics?.summary ?? "")")
         }
     }
     await streamEngine.releaseModels()
-    let obsByID = Dictionary(uniqueKeysWithValues: zip(recording.preview.map(\.id), streamed))
-    for window in FrameWindows.disjoint(recording.preview) {
+    let obsByID = Dictionary(uniqueKeysWithValues: zip(previewFrames.map(\.id), streamed))
+    for window in FrameWindows.disjoint(previewFrames) {
         let depths = window.compactMap { obsByID[$0.id] }
         guard depths.count == window.count else { continue }
         do {
@@ -380,7 +387,7 @@ if hasStreaming && realtimeRuns.isEmpty && !options.disjointPreview {
             print("  deferred: \(error.localizedDescription)")
         }
     }
-    print("Preview streamed \(recording.preview.count) frames in \(previewStarted.duration(to: .now))")
+    print("Preview streamed \(previewFrames.count) frames in \(previewStarted.duration(to: .now))")
 } else {
     for window in previewWindows {
         let depth = try await observePreview(window)
@@ -401,12 +408,12 @@ if hasStreaming && realtimeRuns.isEmpty && !options.disjointPreview {
 // Every window, in order, is the complete preview the live one should match.
 let reference = realtimeRuns.isEmpty ? Mesh() : try await preview.liveMesh()
 for realtime in realtimeRuns {
-    let result = try await realtime.run(recording.preview, depth: observePreview)
+    let result = try await realtime.run(previewFrames, depth: observePreview)
     // The complete preview of the views up to the newest one the live preview reached: anything
     // missing there is a hole in an area the user already scanned.
     let newest = result.windows.joined().max() ?? 0
     let scanned = ScanFusion()
-    for window in FrameWindows.covering(Array(recording.preview.prefix(newest + 1))) {
+    for window in FrameWindows.covering(Array(previewFrames.prefix(newest + 1))) {
         _ = try? await scanned.add(frames: window, depth: try await observePreview(window))
     }
     let scannedReference = try await scanned.liveMesh()
@@ -427,7 +434,7 @@ for realtime in realtimeRuns {
                  realtime.sharesImages ? "shared images" : "window images only"))
     print("  windows: " + result.windows.map { "\($0)" }.joined(separator: " "))
     print(String(format: "  %d windows, %d of %d views mapped at stop, %d windows deferred",
-                 result.windows.count, result.mappedViews, recording.preview.count, result.deferredWindows))
+                 result.windows.count, result.mappedViews, previewFrames.count, result.deferredWindows))
     print(String(format: "  delay from capture to preview: median %.2f s, 90th percentile %.2f s, max %.2f s",
                  percentile(result.delays, 0.5), percentile(result.delays, 0.9), result.delays.last ?? 0))
     print(String(format: "  live mesh: %d triangles (complete preview %d)", result.mesh.triangleCount, reference.triangleCount))
@@ -441,21 +448,22 @@ for realtime in realtimeRuns {
                  1000 * percentile(meshTimes.sorted(), 0.5), 1000 * (meshTimes.max() ?? 0)))
 }
 report("Preview registration", await preview.diagnostics())
-let truthDepth = groundTruth.map { GroundTruthDepth(side: $0.side, depths: $0.depths) }
-if options.loopClosure, options.skipDetail { await reportLoopClosure(preview, frames: recording.preview, truth: truthDepth) }
+if options.loopClosure, options.skipDetail { await reportLoopClosure(preview, frames: previewFrames, truth: groundTruth?.aligned(to: previewFrames, reference: recording.detail)) }
 var cloud = try await preview.refine()
 report("Preview after refinement", await preview.diagnostics())
-await evaluate("Preview", cloud, preview, side: ModelInput.previewSide)
+await evaluate("Preview", cloud, preview, views: previewFrames)
 
 if !options.skipDetail {
     let detail = ScanFusion()
-    let windows = options.overlappingDetail ? FrameWindows.covering(recording.detail) : FrameWindows.disjoint(recording.detail)
+    let detailSize = try await engine.detailSize()
+    let detailFrames = try FrameSampler.replayFrames(recording.detail, alternate: recording.preview, size: detailSize)
+    let windows = options.overlappingDetail ? FrameWindows.covering(detailFrames) : FrameWindows.disjoint(detailFrames)
     let started = ContinuousClock.now
     var pendingRegistration: Task<Void, Error>?
     defer { pendingRegistration?.cancel() }
     for start in stride(from: 0, to: windows.count, by: 2) {
         let batch = Array(windows[start..<min(start + 2, windows.count)])
-        let depth = try await engine.observe(windows: batch.map { $0.map(\.rgb) }, side: ModelInput.detailSide)
+        let depth = try await engine.observe(windows: batch.map { $0.map(\.rgb) }, size: detailSize)
         print("Detail batch: \(await engine.lastMetrics?.summary ?? "")")
         try await pendingRegistration?.value
         pendingRegistration = Task {
@@ -463,11 +471,11 @@ if !options.skipDetail {
         }
     }
     try await pendingRegistration?.value
-    if options.loopClosure { await reportLoopClosure(detail, frames: recording.detail, truth: truthDepth) }
+    if options.loopClosure { await reportLoopClosure(detail, frames: detailFrames, truth: groundTruth?.aligned(to: detailFrames, reference: recording.detail)) }
     cloud = try await detail.refine()
     print("Detail pass \(started.duration(to: .now))")
     report("Detail after refinement", await detail.diagnostics())
-    await evaluate("Detail", cloud, detail, side: ModelInput.detailSide)
+    await evaluate("Detail", cloud, detail, views: detailFrames)
     for voxelSize in options.mesh ? (options.voxelSizes.isEmpty ? [nil] : options.voxelSizes.map(Optional.some)) : [] {
         let meshStarted = ContinuousClock.now
         let (mesh, depthTime) = try await detail.meshWithTiming(

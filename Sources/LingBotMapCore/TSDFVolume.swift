@@ -55,10 +55,11 @@ struct TSDFVolume {
     mutating func integrate(
         _ view: DepthEstimate, step: Int = 2, precomputedDepth: [Float]? = nil, grazingWeights: [Float]? = nil
     ) {
-        let side = view.side
+        let size = view.size
+        let width = size.width, height = size.height
         let confidence = view.depth.confidence
         let depth: [Float]
-        if let precomputedDepth, precomputedDepth.count == side * side {
+        if let precomputedDepth, precomputedDepth.count == size.pixelCount {
             depth = precomputedDepth
         } else {
             depth = Self.filteredDepth(of: view)
@@ -71,7 +72,7 @@ struct TSDFVolume {
         let touched = Self.touchedBlocks(of: view, depth: depth, step: step, voxelSize: voxelSize, truncation: truncation)
 
         let worldToCamera = view.image.worldToCamera
-        let last = Float(side - 1)
+        let lastX = Float(width - 1), lastY = Float(height - 1)
         let rgb = view.depth.rgb
         // Moving one voxel along each block axis moves the camera-space point by a fixed amount.
         let stepX = (worldToCamera * SIMD4(voxelSize, 0, 0, 0))
@@ -99,8 +100,8 @@ struct TSDFVolume {
                         let invZ = 1 / camera.z
                         let x = (camera.x * invZ * intrinsics.x + intrinsics.z).rounded()
                         let y = (camera.y * invZ * intrinsics.y + intrinsics.w).rounded()
-                        guard x >= 1, y >= 1, x < last, y < last else { continue }
-                        let pixel = Int(y) * side + Int(x)
+                        guard x >= 1, y >= 1, x < lastX, y < lastY else { continue }
+                        let pixel = Int(y) * width + Int(x)
                         let measured = depth[pixel]
                         guard measured > 0 else { continue }
                         let signed = measured - camera.z
@@ -155,37 +156,38 @@ struct TSDFVolume {
 
     /// Corrected metric depth once per pixel, with zero where it is unreliable or on a depth edge.
     static func filteredDepth(of view: DepthEstimate) -> [Float] {
-        let side = view.side
-        let count = side * side
+        let size = view.size
+        let width = size.width, height = size.height
+        let count = size.pixelCount
         let confidence = view.depth.confidence
         let scale = view.correction.scale
         let shift = view.correction.shift
         let tilt = view.correction.tilt
-        let half = Float(side) / 2
+        let half = Float(width) / 2
         let rawDepth = view.depth.depth
-        let limit = 1 + 0.12 * Float(ModelInput.previewSide) / Float(side)
+        let limit = 1 + 0.12 * Float(ModelInput.previewSide) / Float(size.shortEdge)
 
         var corrected = [Float](repeating: 0, count: count)
-        for row in 0..<side {
-            let offsetY = Float(row) / half - 1
+        for row in 0..<height {
+            let offsetY = Float(row) / (Float(height) / 2) - 1
             let rowScale = scale + tilt.y * offsetY
-            let rowBase = row * side
-            for column in 0..<side {
+            let rowBase = row * width
+            for column in 0..<width {
                 let pixel = rowBase + column
                 let offsetX = Float(column) / half - 1
                 corrected[pixel] = rawDepth[pixel] * (rowScale + tilt.x * offsetX) + shift
             }
         }
         var built = [Float](repeating: 0, count: count)
-        for row in 1..<(side - 1) {
-            let rowBase = row * side
-            for column in 1..<(side - 1) {
+        for row in 1..<max(1, height - 1) {
+            let rowBase = row * width
+            for column in 1..<max(1, width - 1) {
                 let pixel = rowBase + column
                 let distance = corrected[pixel]
                 let conf = confidence[pixel]
                 guard conf.isFinite, conf >= 1.5, (0.15...12).contains(distance) else { continue }
                 let left = corrected[pixel - 1], right = corrected[pixel + 1]
-                let above = corrected[pixel - side], below = corrected[pixel + side]
+                let above = corrected[pixel - width], below = corrected[pixel + width]
                 let nearest = min(left, right, above, below)
                 let farthest = max(left, right, above, below)
                 if nearest > 0, farthest <= nearest * limit {
@@ -200,7 +202,8 @@ struct TSDFVolume {
     static func touchedBlocks(
         of view: DepthEstimate, depth: [Float], step: Int, voxelSize: Float, truncation: Float
     ) -> Set<SIMD3<Int32>> {
-        let side = view.side
+        let size = view.size
+        let width = size.width, height = size.height
         let invBlockSize = 1 / (voxelSize * Float(blockSide))
         let transform = view.frame.transform
         let origin = SIMD3(transform.columns.3.x, transform.columns.3.y, transform.columns.3.z)
@@ -214,10 +217,10 @@ struct TSDFVolume {
             recent = (key, recent.0, recent.1)
             touched.insert(key)
         }
-        for row in stride(from: 1, to: side - 1, by: step) {
-            let rowBase = row * side
+        for row in stride(from: 1, to: height - 1, by: step) {
+            let rowBase = row * width
             let ry = (Float(row) - intrinsics.w) * invFy
-            for column in stride(from: 1, to: side - 1, by: step) {
+            for column in stride(from: 1, to: width - 1, by: step) {
                 let pixel = rowBase + column
                 let distance = depth[pixel]
                 guard distance > 0 else { continue }
@@ -573,7 +576,7 @@ extension ScanFusion {
         voxelSize: Float?, backend: TSDFBackend, filteredDepths: [[Float]]?, sampler: BestViewSampler? = nil,
         grazingWeights: [[Float]]? = nil
     ) throws -> Mesh {
-        let size = voxelSize ?? (views.first.map { $0.side > ModelInput.previewSide ? 0.015 : 0.03 } ?? 0.03)
+        let size = voxelSize ?? (views.first.map { $0.size.pixelCount > ModelInput.previewSize.pixelCount ? 0.015 : 0.03 } ?? 0.03)
         var result: Mesh
         if backend == .automatic, let metal = MetalTSDFIntegrator.shared,
            let volume = try metal.integrate(views, precomputedDepths: filteredDepths, grazingWeights: grazingWeights,

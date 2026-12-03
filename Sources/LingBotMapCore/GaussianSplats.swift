@@ -259,7 +259,7 @@ extension ScanFusion {
         let views = self.views
         let depths: [[Float]] = filteredDepths
             ?? views.map { view in
-                (0..<(view.side * view.side)).map { pixel in
+                (0..<(view.size.pixelCount)).map { pixel in
                     guard !view.isOnEdge(pixel), let distance = view.metricDepth(at: pixel) else { return 0 }
                     return distance
                 }
@@ -295,8 +295,9 @@ extension ScanFusion {
     private static func splatSamples(
         of view: DepthEstimate, depth: [Float], voxelSize: Float
     ) -> [SIMD3<Int32>: SplatAccumulator] {
-        let side = view.side
-        guard depth.count == side * side, side > 2 else { return [:] }
+        let size = view.size
+        let width = size.width, height = size.height
+        guard depth.count == size.pixelCount, size.shortEdge > 2 else { return [:] }
         let intrinsics = view.frame.intrinsics
         let transform = view.frame.transform
         let rotation = simd_float3x3(
@@ -306,12 +307,12 @@ extension ScanFusion {
         )
         let rgb = view.depth.rgb
         let confidence = view.depth.confidence
-        let hasColor = rgb.count == side * side * 4
+        let hasColor = rgb.count == size.pixelCount * 4
 
         @inline(__always)
         func cameraPoint(_ pixel: Int, _ distance: Float) -> SIMD3<Float> {
-            SIMD3((Float(pixel % side) - intrinsics.z) / intrinsics.x * distance,
-                  (Float(pixel / side) - intrinsics.w) / intrinsics.y * distance,
+            SIMD3((Float(pixel % width) - intrinsics.z) / intrinsics.x * distance,
+                  (Float(pixel / width) - intrinsics.w) / intrinsics.y * distance,
                   distance)
         }
         /// A neighbor on the same surface, or nil across a depth step.
@@ -323,14 +324,14 @@ extension ScanFusion {
         }
 
         var cells: [SIMD3<Int32>: SplatAccumulator] = [:]
-        for row in 1..<(side - 1) {
-            for column in 1..<(side - 1) {
-                let pixel = row * side + column
+        for row in 1..<max(1, height - 1) {
+            for column in 1..<max(1, width - 1) {
+                let pixel = row * width + column
                 let distance = depth[pixel]
                 guard distance > 0 else { continue }
                 let center = cameraPoint(pixel, distance)
                 let left = neighbor(pixel - 1, distance), right = neighbor(pixel + 1, distance)
-                let above = neighbor(pixel - side, distance), below = neighbor(pixel + side, distance)
+                let above = neighbor(pixel - width, distance), below = neighbor(pixel + width, distance)
                 guard left != nil || right != nil, above != nil || below != nil else { continue }
                 let horizontal = (right ?? center) - (left ?? center)
                 let vertical = (below ?? center) - (above ?? center)

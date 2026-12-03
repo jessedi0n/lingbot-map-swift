@@ -27,6 +27,10 @@ extension ReconstructionEngine {
     /// Inspects per-operation device placement for every model stage using `MLComputePlan`.
     /// Use this before committing to a Neural Engine or multifunction export.
     public func computePlan(side: Int = ModelInput.previewSide) async throws -> [StageComputePlan] {
+        try await computePlan(size: FrameSize(square: side))
+    }
+
+    public func computePlan(size: FrameSize) async throws -> [StageComputePlan] {
         let stages = try ModelStage.load(from: models).activeStages(predictingCameraPose: predictsCameraPose)
         var results: [StageComputePlan] = []
         results.reserveCapacity(stages.count)
@@ -38,7 +42,7 @@ extension ReconstructionEngine {
             }
             let configuration = MLModelConfiguration()
             configuration.computeUnits = effectiveComputeUnits(for: stage)
-            if side != ModelInput.previewSide { configuration.functionName = "detail" }
+            configuration.functionName = try functionName(for: size)
 
             let plan = try await MLComputePlan.load(contentsOf: url, configuration: configuration)
             var aneOps = 0, gpuOps = 0, cpuOps = 0

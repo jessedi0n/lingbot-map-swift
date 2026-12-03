@@ -3,7 +3,7 @@ import CoreImage
 import CoreVideo
 import LingBotMapCore
 
-/// Converts camera frames to the square RGBA input of the model.
+/// Converts camera frames to the RGBA input of the model.
 /// `CIContext` is thread-safe, so sampling calls can run concurrently across sizes.
 public final class FrameSampler: @unchecked Sendable {
     private let context = CIContext(options: [.cacheIntermediates: false])
@@ -14,7 +14,15 @@ public final class FrameSampler: @unchecked Sendable {
     @available(iOS 26.0, macOS 26.0, *)
     @concurrent
     public func sample(_ buffer: CVReadOnlyPixelBuffer, orientation: ImageOrientation = .upright, side target: Int = ModelInput.previewSide) async throws -> [UInt8] {
+        try await sample(buffer, orientation: orientation, size: FrameSize(square: target))
+    }
+
+    /// Aspect-fills and rotates a camera buffer into the requested upright dimensions.
+    @available(iOS 26.0, macOS 26.0, *)
+    @concurrent
+    public func sample(_ buffer: CVReadOnlyPixelBuffer, orientation: ImageOrientation = .upright, size target: FrameSize) async throws -> [UInt8] {
         try Task.checkCancellation()
+        guard target.shortEdge > 0 else { throw ReconstructionError.invalidFrame }
         return try buffer.withUnsafeBuffer { pixelBuffer in
             let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
             switch format {
@@ -36,8 +44,18 @@ public final class FrameSampler: @unchecked Sendable {
         _ buffer: CVReadOnlyPixelBuffer, frameID: Int, orientation: ImageOrientation = .upright,
         side target: Int = 1024, quality: Float = 0.85
     ) async throws -> KeyframeImage {
-        let rgba = try await sample(buffer, orientation: orientation, side: target)
-        return try KeyframeImage.encode(frameID: frameID, rgba: rgba, side: target, quality: quality)
+        try await sampleKeyframe(buffer, frameID: frameID, orientation: orientation,
+                                 size: FrameSize(square: target), quality: quality)
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    @concurrent
+    public func sampleKeyframe(
+        _ buffer: CVReadOnlyPixelBuffer, frameID: Int, orientation: ImageOrientation = .upright,
+        size target: FrameSize, quality: Float = 0.85
+    ) async throws -> KeyframeImage {
+        let rgba = try await sample(buffer, orientation: orientation, size: target)
+        return try KeyframeImage.encode(frameID: frameID, rgba: rgba, size: target, quality: quality)
     }
 
     /// Center-crops a `DepthFloat32` buffer to a square, resamples it with nearest-neighbor to
@@ -52,8 +70,22 @@ public final class FrameSampler: @unchecked Sendable {
         side target: Int = GroundTruthDepth.defaultSide,
         minimumConfidence: UInt8 = 1
     ) async throws -> [Float] {
+        try await sampleDepth(depthBuffer, confidence: confidenceBuffer, orientation: orientation,
+                              size: FrameSize(square: target), minimumConfidence: minimumConfidence)
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    @concurrent
+    public func sampleDepth(
+        _ depthBuffer: CVReadOnlyPixelBuffer,
+        confidence confidenceBuffer: CVReadOnlyPixelBuffer? = nil,
+        orientation: ImageOrientation = .upright,
+        size target: FrameSize,
+        minimumConfidence: UInt8 = 1
+    ) async throws -> [Float] {
         try Task.checkCancellation()
-        guard target > 0 else { throw ReconstructionError.invalidFrame }
+        let sensor = orientation.oriented(target)
+        guard target.shortEdge > 0 else { throw ReconstructionError.invalidFrame }
         return try depthBuffer.withUnsafeBuffer { depthPixelBuffer in
             guard CVPixelBufferGetPixelFormatType(depthPixelBuffer) == kCVPixelFormatType_DepthFloat32,
                   CVPixelBufferLockBaseAddress(depthPixelBuffer, .readOnly) == kCVReturnSuccess else {
@@ -63,31 +95,29 @@ public final class FrameSampler: @unchecked Sendable {
 
             let width = CVPixelBufferGetWidth(depthPixelBuffer)
             let height = CVPixelBufferGetHeight(depthPixelBuffer)
-            let side = min(width, height)
-            guard side > 0,
+            guard min(width, height) > 0,
                   let depthBase = CVPixelBufferGetBaseAddress(depthPixelBuffer) else {
                 throw ReconstructionError.invalidFrame
             }
             let depthStride = CVPixelBufferGetBytesPerRow(depthPixelBuffer)
-            let cropX = (width - side) / 2
-            let cropY = (height - side) / 2
+            let crop = Self.sensorCrop(width: width, height: height, size: sensor)
 
             func sample(confidenceBase: UnsafeMutableRawPointer?, confidenceStride: Int, confidenceWidth: Int, confidenceHeight: Int) -> [Float] {
-                var result = [Float](repeating: 0, count: target * target)
+                var result = [Float](repeating: 0, count: target.pixelCount)
                 let useConfidence = confidenceBase != nil && confidenceWidth == width && confidenceHeight == height
-                for row in 0..<target {
-                    let srcY = cropY + min(side - 1, ((2 * row + 1) * side) / (2 * target))
+                for row in 0..<sensor.height {
+                    let srcY = min(height - 1, Int(crop.minY + (Double(row) + 0.5) * crop.height / Double(sensor.height)))
                     let depthRow = depthBase.advanced(by: srcY * depthStride).assumingMemoryBound(to: Float.self)
                     let confRow = useConfidence
                         ? confidenceBase!.advanced(by: srcY * confidenceStride).assumingMemoryBound(to: UInt8.self)
                         : nil
-                    for column in 0..<target {
-                        let srcX = cropX + min(side - 1, ((2 * column + 1) * side) / (2 * target))
+                    for column in 0..<sensor.width {
+                        let srcX = min(width - 1, Int(crop.minX + (Double(column) + 0.5) * crop.width / Double(sensor.width)))
                         if let confRow, confRow[srcX] < minimumConfidence { continue }
                         let value = depthRow[srcX]
                         guard value.isFinite, value > 0 else { continue }
-                        let pixel = orientation.pixel(x: column, y: row, last: target - 1)
-                        result[pixel.y * target + pixel.x] = value
+                        let pixel = orientation.pixel(x: column, y: row, in: sensor)
+                        result[pixel.y * target.width + pixel.x] = value
                     }
                 }
                 return result
@@ -112,7 +142,7 @@ public final class FrameSampler: @unchecked Sendable {
         }
     }
 
-    private func convertNV12(_ buffer: CVPixelBuffer, fullRange: Bool, orientation: ImageOrientation, target: Int) throws -> [UInt8] {
+    private func convertNV12(_ buffer: CVPixelBuffer, fullRange: Bool, orientation: ImageOrientation, target: FrameSize) throws -> [UInt8] {
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
             throw ReconstructionError.invalidFrame
         }
@@ -129,12 +159,12 @@ public final class FrameSampler: @unchecked Sendable {
         }
         let yStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         let uvStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
-        let side = min(width, height)
-        let cropX = (width - side) / 2
-        let cropY = (height - side) / 2
+        let sensor = orientation.oriented(target)
+        let crop = Self.sensorCrop(width: width, height: height, size: sensor)
         // Average every source pixel an output pixel covers. Point sampling aliases
         // fine texture, which the model and the triangulation read as detail.
-        let edges = (0...target).map { $0 * side / target }
+        let edgesX = (0...sensor.width).map { Int(crop.minX + Double($0) * crop.width / Double(sensor.width)) }
+        let edgesY = (0...sensor.height).map { Int(crop.minY + Double($0) * crop.height / Double(sensor.height)) }
         let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil)
         let is601 = matrix.map { CFEqual($0, kCVImageBufferYCbCrMatrix_ITU_R_601_4) } ?? false
         let primaries = CVBufferCopyAttachment(buffer, kCVImageBufferColorPrimariesKey, nil)
@@ -146,16 +176,16 @@ public final class FrameSampler: @unchecked Sendable {
         let yOffset: Float = fullRange ? 0 : 16
         let yScale: Float = fullRange ? 1 : 255 / 219
         let uvScale: Float = fullRange ? 1 : 255 / 224
-        var rgba = [UInt8](repeating: 255, count: target * target * 4)
+        var rgba = [UInt8](repeating: 255, count: target.pixelCount * 4)
 
-        for row in 0..<target {
-            let top = cropY + edges[row]
-            let bottom = max(cropY + edges[row + 1], top + 1)
+        for row in 0..<sensor.height {
+            let top = edgesY[row]
+            let bottom = max(edgesY[row + 1], top + 1)
             let chromaTop = min(top / 2, chromaHeight - 1)
             let chromaBottom = min(max((bottom + 1) / 2, chromaTop + 1), chromaHeight)
-            for column in 0..<target {
-                let left = cropX + edges[column]
-                let right = max(cropX + edges[column + 1], left + 1)
+            for column in 0..<sensor.width {
+                let left = edgesX[column]
+                let right = max(edgesX[column + 1], left + 1)
                 var lumaSum = 0
                 for y in top..<bottom {
                     let line = yPlane + y * yStride
@@ -175,8 +205,8 @@ public final class FrameSampler: @unchecked Sendable {
                 let luma = (Float(lumaSum) / Float((bottom - top) * (right - left)) - yOffset) * yScale
                 let cb = (Float(cbSum) / chromaCount - 128) * uvScale
                 let cr = (Float(crSum) / chromaCount - 128) * uvScale
-                let pixel = orientation.pixel(x: column, y: row, last: target - 1)
-                let output = (pixel.y * target + pixel.x) * 4
+                let pixel = orientation.pixel(x: column, y: row, in: sensor)
+                let output = (pixel.y * target.width + pixel.x) * 4
                 let r = luma + redCr * cr
                 let g = luma - greenCb * cb - greenCr * cr
                 let b = luma + blueCb * cb
@@ -193,6 +223,20 @@ public final class FrameSampler: @unchecked Sendable {
             }
         }
         return rgba
+    }
+
+    private static func sensorCrop(width: Int, height: Int, size: FrameSize) -> CGRect {
+        // Keep the original integer-centered square crop for existing models and recordings.
+        if size.isSquare {
+            let side = min(width, height)
+            return CGRect(x: (width - side) / 2, y: (height - side) / 2, width: side, height: side)
+        }
+        let sourceWidth = Double(width), sourceHeight = Double(height)
+        let scale = max(Double(size.width) / sourceWidth, Double(size.height) / sourceHeight)
+        let cropWidth = min(sourceWidth, Double(size.width) / scale)
+        let cropHeight = min(sourceHeight, Double(size.height) / scale)
+        return CGRect(x: (sourceWidth - cropWidth) / 2, y: (sourceHeight - cropHeight) / 2,
+                      width: cropWidth, height: cropHeight)
     }
 
     private static let p3ToLinearLUT: [Float] = (0...255).map { i in
@@ -222,28 +266,28 @@ public final class FrameSampler: @unchecked Sendable {
         return (toSRGB(sr), toSRGB(sg), toSRGB(sb))
     }
 
-    private func convertWithCoreImage(_ buffer: CVPixelBuffer, orientation: ImageOrientation, target: Int) throws -> [UInt8] {
+    private func convertWithCoreImage(_ buffer: CVPixelBuffer, orientation: ImageOrientation, target: FrameSize) throws -> [UInt8] {
         let image = CIImage(cvPixelBuffer: buffer)
         let extent = image.extent
-        let side = min(extent.width, extent.height)
-        guard side > 0 else { throw ReconstructionError.invalidFrame }
-        let crop = CGRect(x: extent.midX - side / 2, y: extent.midY - side / 2, width: side, height: side)
-        let scale = CGFloat(target) / side
+        let sensor = orientation.oriented(target)
+        guard min(extent.width, extent.height) > 0 else { throw ReconstructionError.invalidFrame }
+        let size = sensor.cropExtent(in: SIMD2(Float(extent.width), Float(extent.height)))
+        let crop = CGRect(x: extent.midX - CGFloat(size.x) / 2, y: extent.midY - CGFloat(size.y) / 2,
+                          width: CGFloat(size.x), height: CGFloat(size.y))
         let resized = image.cropped(to: crop)
             .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
-            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let bitmap = context.createCGImage(resized, from: CGRect(x: 0, y: 0, width: target, height: target)) else {
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(sensor.width) / crop.width, y: CGFloat(sensor.height) / crop.height))
+        guard let bitmap = context.createCGImage(resized, from: CGRect(x: 0, y: 0, width: sensor.width, height: sensor.height)) else {
             throw ReconstructionError.invalidFrame
         }
-        let pixels = try Self.pixels(from: bitmap, side: target)
+        let pixels = try Self.pixels(from: bitmap, size: sensor)
         guard orientation != .upright else { return pixels }
-        let size = target
         var rotated = pixels
-        for y in 0..<size {
-            for x in 0..<size {
-                let destination = orientation.pixel(x: x, y: y, last: size - 1)
-                let input = (y * size + x) * 4
-                let output = (destination.y * size + destination.x) * 4
+        for y in 0..<sensor.height {
+            for x in 0..<sensor.width {
+                let destination = orientation.pixel(x: x, y: y, in: sensor)
+                let input = (y * sensor.width + x) * 4
+                let output = (destination.y * target.width + destination.x) * 4
                 rotated[output..<(output + 4)] = pixels[input..<(input + 4)]
             }
         }
@@ -252,25 +296,64 @@ public final class FrameSampler: @unchecked Sendable {
 
     /// Draws `image` center-cropped into `side` × `side` RGBA pixels.
     public static func pixels(from image: CGImage, side: Int) throws -> [UInt8] {
-        let minSide = min(image.width, image.height)
-        guard minSide > 0, side > 0 else { throw ReconstructionError.invalidFrame }
-        let scale = Double(side) / Double(minSide)
+        try pixels(from: image, size: FrameSize(square: side))
+    }
+
+    /// Draws an image into a centered aspect-fill crop.
+    public static func pixels(from image: CGImage, size: FrameSize) throws -> [UInt8] {
+        guard min(image.width, image.height) > 0, size.shortEdge > 0 else { throw ReconstructionError.invalidFrame }
+        let scale = max(Double(size.width) / Double(image.width), Double(size.height) / Double(image.height))
         let width = Double(image.width) * scale
         let height = Double(image.height) * scale
-        var rgba = [UInt8](repeating: 255, count: side * side * 4)
+        var rgba = [UInt8](repeating: 255, count: size.pixelCount * 4)
         try rgba.withUnsafeMutableBytes { bytes in
             guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
                   let context = CGContext(
-                    data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8,
-                    bytesPerRow: side * 4, space: colorSpace,
+                    data: bytes.baseAddress, width: size.width, height: size.height, bitsPerComponent: 8,
+                    bytesPerRow: size.width * 4, space: colorSpace,
                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
                   ) else {
                 throw ReconstructionError.invalidFrame
             }
             context.interpolationQuality = .high
-            context.draw(image, in: CGRect(x: (Double(side) - width) / 2, y: (Double(side) - height) / 2,
+            context.draw(image, in: CGRect(x: (Double(size.width) - width) / 2, y: (Double(size.height) - height) / 2,
                                            width: width, height: height))
         }
         return rgba
+    }
+}
+
+extension FrameSampler {
+    /// Retargets saved RGBA pixels and their intrinsics to another model input.
+    public static func resample(_ frame: ScanFrame, to size: FrameSize) throws -> ScanFrame {
+        guard frame.size != size else { return frame }
+        guard frame.size.shortEdge > 0, frame.rgb.count == frame.size.pixelCount * 4,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: Data(frame.rgb) as CFData),
+              let image = CGImage(
+                width: frame.size.width, height: frame.size.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: frame.size.width * 4, space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              ) else { throw ReconstructionError.invalidFrame }
+        return try frame.resized(rgb: pixels(from: image, size: size), size: size)
+    }
+
+    /// Uses an exact stored rendition when available, otherwise crops the rendition best matching the target aspect.
+    public static func replayFrames(_ preferred: [ScanFrame], alternate: [ScanFrame], size: FrameSize) throws -> [ScanFrame] {
+        let alternateByID = Dictionary(alternate.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return try preferred.map { frame in
+            guard frame.size != size, let other = alternateByID[frame.id] else {
+                return try resample(frame, to: size)
+            }
+            if other.size == size { return other }
+            // Keep the most field of view, then the most pixels, so equal crops never upsample.
+            func rank(_ source: FrameSize) -> (Float, Int) {
+                let extent = size.cropExtent(in: SIMD2(Float(source.width), Float(source.height)))
+                return (extent.x * extent.y / Float(source.pixelCount), source.pixelCount)
+            }
+            let source = rank(other.size) > rank(frame.size) ? other : frame
+            return try resample(source, to: size)
+        }
     }
 }

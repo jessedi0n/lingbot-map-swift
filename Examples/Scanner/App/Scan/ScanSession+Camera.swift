@@ -47,9 +47,21 @@ extension ScanSession {
         // A failure resurfaces with the first real scan frame.
         let cleanup = modelCleanup
         modelCleanup = nil
+        captureSizes = nil
         preloading = Task { [weak self, engine, streamingEngine] in
             await cleanup?.value
             guard !Task.isCancelled else { return }
+            do {
+                guard let self, self.scanID == id else { return }
+                let sizes = try await self.modelInputSizes()
+                guard !Task.isCancelled, self.scanID == id else { return }
+                self.captureSizes = sizes
+            } catch {
+                guard let self, self.scanID == id, !Task.isCancelled else { return }
+                self.preloading = nil
+                self.fail(error)
+                return
+            }
             let ready: Bool
             if let streamingEngine {
                 if await streamingEngine.isPrepared {
@@ -342,13 +354,28 @@ extension ScanSession {
         let (width, height) = image.withUnsafeBuffer {
             (Float(CVPixelBufferGetWidth($0)), Float(CVPixelBufferGetHeight($0)))
         }
-        guard width > 0, height > 0 else { return }
+        guard let sizes = captureSizes, width > 0, height > 0 else { return }
         let placement = mapper.place(
             cameraTransform: frame.camera.transform, intrinsics: frame.camera.intrinsics,
-            imageSize: SIMD2(width, height), rotationDegrees: Double(rotation)
+            imageSize: SIMD2(width, height), rotationDegrees: Double(rotation), size: sizes.preview
         )
         let (transform, intrinsics, orientation) = (placement.transform, placement.intrinsics, placement.orientation)
 
+        let detailIntrinsics: SIMD4<Float>
+        if sizes.preview.isSquare, sizes.detail.isSquare {
+            detailIntrinsics = sizes.detail.croppingIntrinsics(
+                intrinsics, from: SIMD2(Float(sizes.preview.width), Float(sizes.preview.height))
+            )
+        } else {
+            detailIntrinsics = mapper.place(
+                cameraTransform: frame.camera.transform, intrinsics: frame.camera.intrinsics,
+                imageSize: SIMD2(width, height), rotationDegrees: Double(rotation), size: sizes.detail
+            ).intrinsics
+        }
+        let longEdge = max(sizes.detail.width, sizes.detail.height)
+        let keyframeScale = max(1, (1024 + longEdge - 1) / longEdge)
+        let keyframeSize = sizes.detail.isSquare ? FrameSize(square: 1024)
+            : FrameSize(width: sizes.detail.width * keyframeScale, height: sizes.detail.height * keyframeScale)
         let timestamp = frame.timestamp
         let worldTransform = frame.camera.transform
         let id = scanID
@@ -356,6 +383,11 @@ extension ScanSession {
         let sampler = self.sampler
         #if DEBUG
         let captureGroundTruth = isCapturingGroundTruth
+        let depthSize = sizes.detail.isSquare ? FrameSize(square: GroundTruthDepth.defaultSide)
+            : FrameSize(width: sizes.detail.width / 2, height: sizes.detail.height / 2)
+        if captureGroundTruth, groundTruthDepth.depths.isEmpty {
+            groundTruthDepth = GroundTruthDepth(size: depthSize)
+        }
         let depthBuffer: CVReadOnlyPixelBuffer? = if captureGroundTruth, let depthMap = frame.sceneDepth?.depthMap {
             CVReadOnlyPixelBuffer(unsafeBuffer: depthMap)
         } else { nil }
@@ -365,22 +397,22 @@ extension ScanSession {
         #endif
         sampling = Task { [weak self] in
             do {
-                async let previewPixels = sampler.sample(image, orientation: orientation)
-                async let detailPixels = sampler.sample(image, orientation: orientation, side: ModelInput.detailSide)
-                async let encodedKeyframe = try? sampler.sampleKeyframe(image, frameID: frameID, orientation: orientation, side: 1024)
+                async let previewPixels = sampler.sample(image, orientation: orientation, size: sizes.preview)
+                async let detailPixels = sampler.sample(image, orientation: orientation, size: sizes.detail)
+                async let encodedKeyframe = try? sampler.sampleKeyframe(image, frameID: frameID, orientation: orientation, size: keyframeSize)
                 #if DEBUG
                 async let sampledDepth: [Float]? = {
                     guard let depthBuffer else { return nil }
-                    return try? await sampler.sampleDepth(depthBuffer, confidence: confidenceBuffer, orientation: orientation)
+                    return try? await sampler.sampleDepth(depthBuffer, confidence: confidenceBuffer, orientation: orientation, size: depthSize)
                 }()
                 let (rgb, detail, keyframe, depth) = (try await previewPixels, try await detailPixels, await encodedKeyframe, await sampledDepth)
                 #else
                 let (rgb, detail, keyframe) = (try await previewPixels, try await detailPixels, await encodedKeyframe)
                 #endif
                 guard let self, self.scanID == id, !Task.isCancelled, self.phase == .recording else { return }
-                let view = ScanFrame(id: self.viewCount, rgb: rgb, transform: transform, intrinsics: intrinsics)
+                let view = ScanFrame(id: self.viewCount, rgb: rgb, size: sizes.preview, transform: transform, intrinsics: intrinsics)
                 self.sampling = nil
-                let detailView = view.resized(rgb: detail, side: ModelInput.detailSide)
+                let detailView = ScanFrame(id: view.id, rgb: detail, size: sizes.detail, transform: transform, intrinsics: detailIntrinsics)
                 // Live preview (windowed or streaming) can skip views to stay close to the camera;
                 // fusion still triangulates against every accepted view.
                 let fusion = self.fusion
@@ -397,7 +429,7 @@ extension ScanSession {
                 self.recording.detail.append(detailView)
                 if captureGroundTruth {
                     self.groundTruthDepth.depths.append(
-                        depth ?? [Float](repeating: 0, count: GroundTruthDepth.defaultSide * GroundTruthDepth.defaultSide)
+                        depth ?? [Float](repeating: 0, count: depthSize.pixelCount)
                     )
                 }
                 #endif

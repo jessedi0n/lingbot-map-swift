@@ -426,12 +426,15 @@ def export_streaming(
 
     if not reference_only:
         manifest = {
-            "side": height,
+            "width": width,
+            "height": height,
             "maxFrames": max_frames,
             "maxPositions": max_positions,
             "tokensPerFrame": tokens_per_frame,
             "stages": manifest_stages,
         }
+        if width == height:
+            manifest["side"] = width
         (output / "StreamingStages.json").write_text(json.dumps(manifest, indent=2) + "\n")
         print(f"Wrote streaming manifest and {len(manifest_stages)} stages to {output}", flush=True)
 
@@ -440,8 +443,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", type=Path, default=Path("ModelCache/upstream-v1"))
     parser.add_argument("--checkpoint", type=Path, default=Path("ModelCache/lingbot-map.pt"))
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--side", type=int, default=DEFAULT_SIDE)
+    parser.add_argument("--output", type=Path)
+    dimensions = parser.add_mutually_exclusive_group()
+    dimensions.add_argument("--side", type=int, default=DEFAULT_SIDE)
+    dimensions.add_argument("--size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES)
     parser.add_argument("--max-positions", type=int, default=DEFAULT_MAX_POSITIONS)
     parser.add_argument("--bits", type=int, default=4, choices=(4, 8))
@@ -450,17 +455,20 @@ def main():
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
 
-    if not DEFAULT_SIDE <= args.side <= 518 or args.side % exp.PATCH:
-        parser.error("side must be a multiple of 14 between 224 and 518")
+    width, height = args.size or (args.side, args.side)
+    if any(not exp.PATCH <= value <= 518 or value % exp.PATCH for value in (width, height)):
+        parser.error("Input dimensions must be multiples of 14 between 14 and 518")
     if args.max_positions < args.max_frames:
         parser.error("max-positions must be >= max-frames")
     if not args.reference_only:
+        if args.output is None:
+            parser.error("--output is required when exporting packages")
         args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(6)
     warnings.filterwarnings("ignore", category=torch.jit.TracerWarning)
     with torch.no_grad():
         model = exp.open_checkpoint(args.upstream, args.checkpoint)
-        rgb = exp.sample_input(None, args.side, args.side)
+        rgb = exp.sample_input(None, height, width)
         export_streaming(
             model, rgb, args.output, args.max_frames, args.bits, args.encoder_bits,
             args.reference_only, grouped=not args.per_block, max_positions=args.max_positions

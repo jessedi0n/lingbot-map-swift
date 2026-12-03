@@ -9,6 +9,11 @@ struct ModelStage: Decodable, Sendable {
     /// When `true`, Core ML can run this stage on the Neural Engine (`.all`) even when
     /// the engine defaults to `.cpuAndGPU` for 4-bit attention stages.
     let preferNeuralEngine: Bool?
+    /// ImageTokens dimensions for the default and optional detail functions.
+    let inputSize: FrameSize?
+    let detailSize: FrameSize?
+    /// A merged pack whose default function is the single-frame streaming entry point.
+    let streamingDefault: Bool?
 
     private static let defaultNeuralEngineStages: Set<String> = ["ImageTokens", "DenseDepth"]
 
@@ -24,6 +29,8 @@ struct ModelStage: Decodable, Sendable {
         let hasCameraPose = stages.last?.name == "CameraPose"
         let depthStage = hasCameraPose ? stages.dropLast().last : stages.last
         guard stages.first?.name == "ImageTokens",
+              stages.first?.inputSize?.isModelInput != false,
+              stages.first?.detailSize?.isModelInput != false,
               depthStage?.name == "DenseDepth",
               stages.count(where: { $0.outputs.contains("tap") }) == 4 else {
             throw ReconstructionError.incompatibleModel("Reconstruction manifest")
@@ -60,5 +67,11 @@ public enum ModelLocation: Sendable {
             let url = directory.appending(path: "\(name).\(suffix)")
             return FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) ? url : nil
         }
+    }
+}
+
+extension FrameSize {
+    var isModelInput: Bool {
+        (14...8192).contains(width) && (14...8192).contains(height) && width % 14 == 0 && height % 14 == 0
     }
 }

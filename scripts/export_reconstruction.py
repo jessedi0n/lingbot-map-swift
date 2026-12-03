@@ -287,6 +287,7 @@ def export(model, rgb, output, bits, encoder_bits, reference_only, per_block=Fal
         print(f"{name} matches upstream (max abs error {(actual - expected).abs().max().item():.6g})", flush=True)
 
     if not reference_only:
+        manifest[0]["inputSize"] = {"width": width, "height": height}
         manifest.append({"name": "CameraPose", "inputs": ["last_tap"], "outputs": ["pose"]})
         (output / "ReconstructionStages.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
@@ -320,8 +321,8 @@ def main():
     args = parser.parse_args()
     encoder_bits = args.encoder_bits if args.encoder_bits is not None else args.bits
     width, height = args.size or (args.side, args.side)
-    if any(not DEFAULT_SIDE <= value <= 518 or value % PATCH for value in (width, height)):
-        parser.error("Input dimensions must be multiples of 14 between 224 and 518")
+    if any(not PATCH <= value <= 518 or value % PATCH for value in (width, height)):
+        parser.error("Input dimensions must be multiples of 14 between 14 and 518")
     if not args.reference_only:
         if (width, height) != (DEFAULT_SIDE, DEFAULT_SIDE) or args.bits != 4 or encoder_bits != 4:
             if args.output.resolve().is_relative_to(APP.resolve()):

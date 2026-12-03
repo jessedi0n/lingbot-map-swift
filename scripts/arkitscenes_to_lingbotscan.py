@@ -87,32 +87,47 @@ def poses(trajectory: Path) -> list[tuple[float, np.ndarray]]:
     return result
 
 
-def square(image: Image.Image, side: int) -> np.ndarray:
-    crop = min(image.size)
-    left, top = (image.width - crop) // 2, (image.height - crop) // 2
-    square = image.crop((left, top, left + crop, top + crop)).convert("RGB")
-    rgba = np.full((side, side, 4), 255, np.uint8)
-    rgba[..., :3] = np.asarray(square.resize((side, side), Image.Resampling.BOX))
+def crop_box(source, target, *, legacy_pixels=False):
+    width, height = source
+    target_width, target_height = target
+    aspect = target_width / target_height
+    crop_width, crop_height = min(width, height * aspect), min(height, width / aspect)
+    left, top = (width - crop_width) / 2, (height - crop_height) / 2
+    if legacy_pixels and target_width == target_height:
+        left, top = int(left), int(top)
+    return left, top, left + crop_width, top + crop_height
+
+
+def rgba_pixels(image: Image.Image, size: tuple[int, int]) -> np.ndarray:
+    width, height = size
+    rgba = np.full((height, width, 4), 255, np.uint8)
+    rgba[..., :3] = np.asarray(image.convert("RGB").resize(
+        size, Image.Resampling.BOX, box=crop_box(image.size, size, legacy_pixels=True)
+    ))
     return rgba
 
 
-def intrinsics(pincam, side: int) -> list[float]:
+def square(image: Image.Image, side: int) -> np.ndarray:
+    return rgba_pixels(image, (side, side))
+
+
+def intrinsics(pincam, size: int | tuple[int, int]) -> list[float]:
+    target = (size, size) if isinstance(size, int) else size
     asset, name = pincam
-    width, height, fx, fy, cx, cy = (float(value) for value in asset.open(name).read().decode().split())
-    crop = min(width, height)
-    scale = side / crop
-    return [fx * scale, fy * scale, (cx - (width - crop) / 2 + 0.5) * scale - 0.5,
-            (cy - (height - crop) / 2 + 0.5) * scale - 0.5]
+    with asset.open(name) as source:
+        width, height, fx, fy, cx, cy = map(float, source.read().decode().split())
+    left, top, right, bottom = crop_box((width, height), target)
+    sx, sy = target[0] / (right - left), target[1] / (bottom - top)
+    return [fx * sx, fy * sy, (cx - left + 0.5) * sx - 0.5, (cy - top + 0.5) * sy - 0.5]
 
 
-def depth(file, side: int) -> np.ndarray:
-    """LiDAR depth in meters, center-cropped and scaled to `side` with nearest sampling."""
+def depth(file, size: int | tuple[int, int]) -> np.ndarray:
+    """LiDAR depth in meters, aspect-filled and scaled using nearest sampling."""
+    target = (size, size) if isinstance(size, int) else size
     asset, name = file
-    image = Image.open(asset.open(name))
-    crop = min(image.size)
-    left, top = (image.width - crop) // 2, (image.height - crop) // 2
-    square = image.crop((left, top, left + crop, top + crop)).resize((side, side), Image.Resampling.NEAREST)
-    return np.asarray(square, np.float32) / 1000
+    with asset.open(name) as source, Image.open(source) as image:
+        resized = image.resize(target, Image.Resampling.NEAREST, box=crop_box(image.size, target, legacy_pixels=True))
+    return np.asarray(resized, np.float32) / 1000
 
 
 def select(trajectory, frames, depths, intrinsic_files):
@@ -141,7 +156,13 @@ def main():
     parser.add_argument("capture", type=Path, help="Folder with vga_wide, vga_wide_intrinsics, lowres_depth, lowres_wide.traj")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--start", type=float, default=0, help="Seconds to skip at the start of the capture")
+    parser.add_argument("--preview-size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"), default=(PREVIEW_SIDE, PREVIEW_SIDE))
+    parser.add_argument("--detail-size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"), default=(DETAIL_SIDE, DETAIL_SIDE))
     args = parser.parse_args()
+    preview, detail = tuple(args.preview_size), tuple(args.detail_size)
+    if any(not 1 <= dimension <= 8192 for dimension in (*preview, *detail)):
+        parser.error("Frame dimensions must be between 1 and 8192 pixels")
+    rectangular = preview[0] != preview[1] or detail[0] != detail[1]
 
     root = args.capture
     trajectory = poses(root / "lowres_wide.traj")
@@ -154,24 +175,32 @@ def main():
 
     views, pixels, truth = [], bytearray(), []
     for index, (_, pose, frame, lidar, pincam) in enumerate(selected):
-        image = Image.open(frame[0].open(frame[1]))
-        views.append({
+        view = {
             "id": index,
             "transform": pose.T.astype(np.float32).flatten().tolist(),
-            "intrinsics": intrinsics(pincam, PREVIEW_SIDE),
-            "previewSide": PREVIEW_SIDE,
-            "detailSide": DETAIL_SIDE,
-            "detailIntrinsics": intrinsics(pincam, DETAIL_SIDE),
-        })
-        pixels += square(image, PREVIEW_SIDE).tobytes()
-        pixels += square(image, DETAIL_SIDE).tobytes()
-        truth.append(depth(lidar, DETAIL_SIDE))
+            "intrinsics": intrinsics(pincam, preview),
+            "detailIntrinsics": intrinsics(pincam, detail),
+        }
+        if rectangular:
+            view["previewSize"] = dict(zip(("width", "height"), preview))
+            view["detailSize"] = dict(zip(("width", "height"), detail))
+        else:
+            view["previewSide"], view["detailSide"] = preview[0], detail[0]
+        views.append(view)
+        with frame[0].open(frame[1]) as source, Image.open(source) as image:
+            pixels += rgba_pixels(image, preview).tobytes()
+            pixels += rgba_pixels(image, detail).tobytes()
+        truth.append(depth(lidar, detail))
 
     header = json.dumps({"views": views}).encode()
-    args.output.write_bytes(b"LINGBOT-SCAN 1\n" + struct.pack("<I", len(header)) + header + bytes(pixels))
+    scan_magic = b"LINGBOT-SCAN 2\n" if rectangular else b"LINGBOT-SCAN 1\n"
+    args.output.write_bytes(scan_magic + struct.pack("<I", len(header)) + bytes(header) + bytes(pixels))
     ground_truth = args.output.with_suffix(".depth")
-    ground_truth.write_bytes(b"LINGBOT-DEPTH 1\n" + struct.pack("<II", DETAIL_SIDE, len(truth))
-                             + np.stack(truth).astype("<f4").tobytes())
+    if detail[0] == detail[1]:
+        depth_header = b"LINGBOT-DEPTH 1\n" + struct.pack("<II", detail[0], len(truth))
+    else:
+        depth_header = b"LINGBOT-DEPTH 2\n" + struct.pack("<III", *detail, len(truth))
+    ground_truth.write_bytes(depth_header + np.stack(truth).astype("<f4").tobytes())
     span = selected[-1][0] - selected[0][0]
     print(f"{len(selected)} views over {span:.1f} s → {args.output} and {ground_truth}")
 

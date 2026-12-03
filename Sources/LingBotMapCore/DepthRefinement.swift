@@ -28,8 +28,15 @@ public enum DepthRefiner {
     public static func refine(
         depth: [Float], rgb: [UInt8], side: Int, options: DepthRefinementOptions = .init()
     ) -> [Float] {
-        let (count, overflow) = side.multipliedReportingOverflow(by: side)
-        guard !overflow, side > 1, depth.count == count, options.radius > 0,
+        refine(depth: depth, rgb: rgb, size: FrameSize(square: side), options: options)
+    }
+
+    public static func refine(
+        depth: [Float], rgb: [UInt8], size: FrameSize, options: DepthRefinementOptions = .init()
+    ) -> [Float] {
+        let width = size.width, height = size.height
+        let (count, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, size.shortEdge > 1, depth.count == count, options.radius > 0,
               options.sigmaSpatial.isFinite, options.sigmaSpatial > 0,
               options.sigmaColor.isFinite, options.sigmaColor > 0,
               options.sigmaDepthRatio.isFinite, options.sigmaDepthRatio > 0
@@ -37,7 +44,7 @@ public enum DepthRefiner {
         let channels = rgb.count / count
         guard (channels == 3 || channels == 4), rgb.count % count == 0 else { return depth }
 
-        let radius = min(options.radius, side - 1)
+        let radius = min(options.radius, max(width, height) - 1)
         let spatial = (0...radius).map { offset in
             let normalized = Float(offset) / options.sigmaSpatial
             return exp(-0.5 * normalized * normalized)
@@ -52,19 +59,19 @@ public enum DepthRefiner {
             return exp(-0.5 * normalized * normalized)
         }
         var result = depth
-        for row in 0..<side {
-            for column in 0..<side {
-                let pixel = row * side + column
+        for row in 0..<height {
+            for column in 0..<width {
+                let pixel = row * width + column
                 let center = depth[pixel]
                 guard center.isFinite, center > 0 else { continue }
                 let base = pixel * channels
                 let red = Int(rgb[base]), green = Int(rgb[base + 1]), blue = Int(rgb[base + 2])
                 var weightedDelta: Float = 0
                 var total: Float = 1 // The center sample has unit weight and zero delta.
-                for y in max(row - radius, 0)...min(row + radius, side - 1) {
+                for y in max(row - radius, 0)...min(row + radius, height - 1) {
                     let rowWeight = spatial[abs(y - row)]
-                    for x in max(column - radius, 0)...min(column + radius, side - 1) {
-                        let neighbor = y * side + x
+                    for x in max(column - radius, 0)...min(column + radius, width - 1) {
+                        let neighbor = y * width + x
                         let sample = depth[neighbor]
                         guard neighbor != pixel, sample.isFinite, sample > 0 else { continue }
                         let delta = sample - center
@@ -91,15 +98,20 @@ public enum DepthRefiner {
     /// Invalid pixels receive zero. Valid pixels without enough neighbors retain full weight,
     /// and a small positive floor keeps nearly tangent observations usable.
     public static func grazingWeights(depth: [Float], side: Int, intrinsics: SIMD4<Float>) -> [Float] {
-        let (count, overflow) = side.multipliedReportingOverflow(by: side)
-        guard !overflow, side > 0, depth.count == count else { return [] }
+        grazingWeights(depth: depth, size: FrameSize(square: side), intrinsics: intrinsics)
+    }
+
+    public static func grazingWeights(depth: [Float], size: FrameSize, intrinsics: SIMD4<Float>) -> [Float] {
+        let width = size.width, height = size.height
+        let (count, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, size.shortEdge > 0, depth.count == count else { return [] }
         let validIntrinsics = intrinsics.x > 0 && intrinsics.y > 0
             && (0..<4).allSatisfy { intrinsics[$0].isFinite }
         var weights = [Float](repeating: 0, count: count)
-        for row in 0..<side {
+        for row in 0..<height {
             let y = (Float(row) - intrinsics.w) / intrinsics.y
-            for column in 0..<side {
-                let pixel = row * side + column
+            for column in 0..<width {
+                let pixel = row * width + column
                 let center = depth[pixel]
                 guard center.isFinite, center > 0 else { continue }
                 weights[pixel] = 1
@@ -119,10 +131,10 @@ public enum DepthRefiner {
                 }
                 guard let dx = slope(
                     before: column > 0 ? depth[pixel - 1] : 0,
-                    after: column + 1 < side ? depth[pixel + 1] : 0
+                    after: column + 1 < width ? depth[pixel + 1] : 0
                 ), let dy = slope(
-                    before: row > 0 ? depth[pixel - side] : 0,
-                    after: row + 1 < side ? depth[pixel + side] : 0
+                    before: row > 0 ? depth[pixel - width] : 0,
+                    after: row + 1 < height ? depth[pixel + width] : 0
                 ) else { continue }
                 let x = (Float(column) - intrinsics.z) / intrinsics.x
                 let ray = SIMD3(x, y, 1)

@@ -4,37 +4,34 @@ import simd
 /// Samples crisp, unoccluded, exposure-leveled colors from the highest-scoring front-facing camera view.
 struct BestViewSampler: Sendable {
     private struct ViewData: Sendable {
-        let depthSide: Int
-        let colorSide: Int
+        let depthSize: FrameSize
+        let colorSize: FrameSize
         let cameraPosition: SIMD3<Float>
         let worldToCamera: simd_float4x4
         let depthIntrinsics: SIMD4<Float>
         let colorIntrinsics: SIMD4<Float>
         let rgb: [UInt8]
-        /// Corrected metric depth at `depthSide × depthSide` (0 when invalid).
+        /// Corrected metric depth at the input resolution (0 when invalid).
         let depth: [Float]
         /// Per-view multiplicative exposure gain fitted from overlapping views.
         var exposureGain: Float = 1
 
         init(_ view: DepthEstimate, keyframe: KeyframeImage? = nil) {
-            let side = view.side
-            self.depthSide = side
+            let size = view.size
+            self.depthSize = size
             self.cameraPosition = view.frame.position
             self.worldToCamera = view.image.worldToCamera
             self.depthIntrinsics = view.frame.intrinsics
 
-            if let keyframe, keyframe.side > side, let hiRes = keyframe.decodeRGBA() {
-                self.colorSide = keyframe.side
+            if let keyframe, keyframe.size.pixelCount > size.pixelCount,
+               keyframe.size.width * size.height == size.width * keyframe.size.height, let hiRes = keyframe.decodeRGBA() {
+                self.colorSize = keyframe.size
                 self.rgb = hiRes
-                let ratio = Float(keyframe.side) / Float(side)
-                self.colorIntrinsics = SIMD4(
-                    view.frame.intrinsics.x * ratio,
-                    view.frame.intrinsics.y * ratio,
-                    (view.frame.intrinsics.z + 0.5) * ratio - 0.5,
-                    (view.frame.intrinsics.w + 0.5) * ratio - 0.5
+                self.colorIntrinsics = keyframe.size.croppingIntrinsics(
+                    view.frame.intrinsics, from: SIMD2(Float(size.width), Float(size.height))
                 )
             } else {
-                self.colorSide = side
+                self.colorSize = size
                 self.rgb = view.depth.rgb
                 self.colorIntrinsics = view.frame.intrinsics
             }
@@ -42,15 +39,15 @@ struct BestViewSampler: Sendable {
             let scale = view.correction.scale
             let shift = view.correction.shift
             let tilt = view.correction.tilt
-            let half = Float(side) / 2
+            let half = Float(size.width) / 2
             let rawDepth = view.depth.depth
             let confidence = view.depth.confidence
-            var metric = [Float](repeating: 0, count: side * side)
-            for row in 0..<side {
-                let offsetY = Float(row) / half - 1
+            var metric = [Float](repeating: 0, count: size.pixelCount)
+            for row in 0..<size.height {
+                let offsetY = Float(row) / (Float(size.height) / 2) - 1
                 let rowScale = scale + tilt.y * offsetY
-                let rowBase = row * side
-                for col in 0..<side {
+                let rowBase = row * size.width
+                for col in 0..<size.width {
                     let p = rowBase + col
                     let conf = confidence[p]
                     guard conf.isFinite, conf >= 1.5 else { continue }
@@ -63,14 +60,13 @@ struct BestViewSampler: Sendable {
 
         @inline(__always)
         func sampleBilinear(x: Float, y: Float) -> SIMD3<UInt8> {
-            let maxCoord = max(colorSide - 2, 0)
-            let x0 = min(max(Int(x), 0), maxCoord)
-            let y0 = min(max(Int(y), 0), maxCoord)
+            let x0 = min(max(Int(x), 0), max(colorSize.width - 2, 0))
+            let y0 = min(max(Int(y), 0), max(colorSize.height - 2, 0))
             let u = min(max(x - Float(x0), 0), 1)
             let v = min(max(y - Float(y0), 0), 1)
-            let i00 = (y0 * colorSide + x0) * 4
-            let stepX = colorSide > 1 ? 4 : 0
-            let stepY = colorSide > 1 ? colorSide * 4 : 0
+            let i00 = (y0 * colorSize.width + x0) * 4
+            let stepX = colorSize.width > 1 ? 4 : 0
+            let stepY = colorSize.height > 1 ? colorSize.width * 4 : 0
             let i10 = i00 + stepX
             let i01 = i00 + stepY
             let i11 = i01 + stepX
@@ -87,9 +83,9 @@ struct BestViewSampler: Sendable {
 
         @inline(__always)
         func lumaAt(x: Float, y: Float) -> Float {
-            let xi = min(max(Int(x.rounded()), 0), colorSide - 1)
-            let yi = min(max(Int(y.rounded()), 0), colorSide - 1)
-            let off = (yi * colorSide + xi) * 4
+            let xi = min(max(Int(x.rounded()), 0), colorSize.width - 1)
+            let yi = min(max(Int(y.rounded()), 0), colorSize.height - 1)
+            let off = (yi * colorSize.width + xi) * 4
             return 0.299 * Float(rgb[off]) + 0.587 * Float(rgb[off + 1]) + 0.114 * Float(rgb[off + 2])
         }
     }
@@ -122,13 +118,13 @@ struct BestViewSampler: Sendable {
         for i in views.indices {
             let viewI = views[i]
             let estI = estimates[i]
-            let step = max(viewI.depthSide / 12, 1)
+            let step = max(viewI.depthSize.shortEdge / 12, 1)
             for j in (i + 1)..<min(i + 6, views.count) {
                 let viewJ = views[j]
                 var ratios: [Float] = []
-                for row in stride(from: step, to: viewI.depthSide - step, by: step) {
-                    for col in stride(from: step, to: viewI.depthSide - step, by: step) {
-                        let p = row * viewI.depthSide + col
+                for row in stride(from: step, to: viewI.depthSize.height - step, by: step) {
+                    for col in stride(from: step, to: viewI.depthSize.width - step, by: step) {
+                        let p = row * viewI.depthSize.width + col
                         let d = viewI.depth[p]
                         guard d > 0 else { continue }
                         let world = estI.position(of: p, distance: d)
@@ -136,12 +132,12 @@ struct BestViewSampler: Sendable {
                         guard camJ.z > 0.15 else { continue }
                         let fxJ = camJ.x / camJ.z * viewJ.depthIntrinsics.x + viewJ.depthIntrinsics.z
                         let fyJ = camJ.y / camJ.z * viewJ.depthIntrinsics.y + viewJ.depthIntrinsics.w
-                        guard fxJ >= 2, fyJ >= 2, fxJ < Float(viewJ.depthSide - 2), fyJ < Float(viewJ.depthSide - 2) else { continue }
-                        let pJ = Int(fyJ.rounded()) * viewJ.depthSide + Int(fxJ.rounded())
+                        guard fxJ >= 2, fyJ >= 2, fxJ < Float(viewJ.depthSize.width - 2), fyJ < Float(viewJ.depthSize.height - 2) else { continue }
+                        let pJ = Int(fyJ.rounded()) * viewJ.depthSize.width + Int(fxJ.rounded())
                         let dJ = viewJ.depth[pJ]
                         guard dJ > 0, abs(dJ - camJ.z) <= max(0.05, camJ.z * 0.08) else { continue }
-                        let colorScaleI = Float(viewI.colorSide) / Float(viewI.depthSide)
-                        let colorScaleJ = Float(viewJ.colorSide) / Float(viewJ.depthSide)
+                        let colorScaleI = Float(viewI.colorSize.width) / Float(viewI.depthSize.width)
+                        let colorScaleJ = Float(viewJ.colorSize.width) / Float(viewJ.depthSize.width)
                         let lumaI = viewI.lumaAt(x: Float(col) * colorScaleI, y: Float(row) * colorScaleI)
                         let lumaJ = viewJ.lumaAt(x: fxJ * colorScaleJ, y: fyJ * colorScaleJ)
                         // Ignore clipped shadows and highlights.
@@ -205,10 +201,10 @@ struct BestViewSampler: Sendable {
             let invZ = 1 / cam.z
             let fxD = cam.x * invZ * view.depthIntrinsics.x + view.depthIntrinsics.z
             let fyD = cam.y * invZ * view.depthIntrinsics.y + view.depthIntrinsics.w
-            let limit = Float(view.depthSide - 2)
-            guard fxD >= 2, fyD >= 2, fxD < limit, fyD < limit else { continue }
+            let limit = Float(view.depthSize.width - 2)
+            guard fxD >= 2, fyD >= 2, fxD < limit, fyD < Float(view.depthSize.height - 2) else { continue }
 
-            let pixel = Int(fyD.rounded()) * view.depthSide + Int(fxD.rounded())
+            let pixel = Int(fyD.rounded()) * view.depthSize.width + Int(fxD.rounded())
             let measured = view.depth[pixel]
             guard measured > 0, abs(measured - cam.z) <= max(0.05, cam.z * 0.08) else { continue }
 

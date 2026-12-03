@@ -104,6 +104,17 @@ final class ScanSession {
         guard StreamingReconstructionEngine.isAvailable(at: location) else { return nil }
         return StreamingReconstructionEngine(models: location, computeUnits: LaunchOptions.computeUnits)
     }()
+    @ObservationIgnored var captureSizes: (preview: FrameSize, detail: FrameSize)?
+
+    func modelInputSizes() async throws -> (preview: FrameSize, detail: FrameSize) {
+        let preview = if let streamingEngine {
+            try await streamingEngine.inputSize()
+        } else {
+            try await engine.previewSize()
+        }
+        return (preview, try await engine.detailSize())
+    }
+
     @ObservationIgnored let sampler = FrameSampler()
     @ObservationIgnored let logger = Logger(subsystem: "LingBotScanner", category: "scan")
     @ObservationIgnored var events: ARSessionEvents?

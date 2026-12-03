@@ -49,19 +49,24 @@ struct MetalTSDFTests {
 
     /// A perfect depth estimate of the room from one camera, with optional depth noise.
     static func view(_ room: Room, id: Int, transform: simd_float4x4, side: Int, noise: Float = 0) -> DepthEstimate {
-        let intrinsics = SIMD4<Float>(Float(side) * 0.9, Float(side) * 0.9, Float(side - 1) / 2, Float(side - 1) / 2)
+        view(room, id: id, transform: transform, size: FrameSize(square: side), noise: noise)
+    }
+
+    static func view(_ room: Room, id: Int, transform: simd_float4x4, size: FrameSize, noise: Float = 0) -> DepthEstimate {
+        let focal = Float(size.shortEdge) * 0.9
+        let intrinsics = SIMD4(focal, focal, Float(size.width - 1) / 2, Float(size.height - 1) / 2)
         let origin = SIMD3(transform.columns.3.x, transform.columns.3.y, transform.columns.3.z)
-        var depth = [Float](repeating: 0, count: side * side)
-        var rgb = [UInt8](repeating: 255, count: side * side * 4)
+        var depth = [Float](repeating: 0, count: size.pixelCount)
+        var rgb = [UInt8](repeating: 255, count: size.pixelCount * 4)
         var random = SplitMix(seed: UInt64(id + 1))
-        for row in 0..<side {
-            for column in 0..<side {
+        for row in 0..<size.height {
+            for column in 0..<size.width {
                 let ray = SIMD4((Float(column) - intrinsics.z) / intrinsics.x, (Float(row) - intrinsics.w) / intrinsics.y, 1, 0)
                 let world = transform * ray
                 let direction = SIMD3(world.x, world.y, world.z)
                 // `ray` has unit camera Z, so the hit distance is the depth along the camera axis.
                 let t = room.hit(origin: origin, direction: direction)
-                let pixel = row * side + column
+                let pixel = row * size.width + column
                 depth[pixel] = t * (1 + noise * random.normal())
                 let color = room.color(at: origin + direction * t)
                 rgb[pixel * 4] = color.x
@@ -69,23 +74,27 @@ struct MetalTSDFTests {
                 rgb[pixel * 4 + 2] = color.z
             }
         }
-        let frame = ScanFrame(id: id, rgb: rgb, side: side, transform: transform, intrinsics: intrinsics)
+        let frame = ScanFrame(id: id, rgb: rgb, size: size, transform: transform, intrinsics: intrinsics)
         let observation = DepthObservation(
-            rgb: rgb, side: side, depth: depth, confidence: [Float](repeating: 3, count: side * side),
+            rgb: rgb, size: size, depth: depth, confidence: [Float](repeating: 3, count: size.pixelCount),
             translation: .zero, rotation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), fieldOfView: SIMD2(1, 1)
         )
         return DepthEstimate(image: MatchImage(frame), depth: observation, window: id / 3,
-                             correction: DepthCorrection(side: side, scale: 1), anchors: [], isAnchored: true)
+                             correction: DepthCorrection(size: size, scale: 1), anchors: [], isAnchored: true)
     }
 
     /// Views sweeping across the far right corner of the room.
     static func cornerViews(side: Int = ModelInput.previewSide, count: Int = 8, noise: Float = 0) -> [DepthEstimate] {
+        cornerViews(size: FrameSize(square: side), count: count, noise: noise)
+    }
+
+    static func cornerViews(size: FrameSize, count: Int = 8, noise: Float = 0) -> [DepthEstimate] {
         (0..<count).map { index in
             let fraction = Float(index) / Float(max(count - 1, 1))
             let position = SIMD3<Float>(-0.6 + 0.5 * fraction, 0.1 * sin(fraction * 3), -0.4 + 0.2 * fraction)
             return view(Room(), id: index, transform: transform(position: position, yaw: 0.2 + 0.5 * fraction,
                                                                 pitch: 0.08 * cos(fraction * 4)),
-                        side: side, noise: noise)
+                        size: size, noise: noise)
         }
     }
 
@@ -100,8 +109,9 @@ struct MetalTSDFTests {
         return sorted.isEmpty ? .infinity : sorted[sorted.count / 2]
     }
 
-    @Test func matchesCPUGeometryOnARoomCorner() throws {
-        let views = Self.cornerViews(noise: 0.002)
+    @Test(arguments: [ModelInput.previewSize, FrameSize(width: 224, height: 168), FrameSize(width: 168, height: 224)])
+    func matchesCPUGeometryOnARoomCorner(_ size: FrameSize) throws {
+        let views = Self.cornerViews(size: size, noise: 0.002)
         let voxelSize: Float = 0.02
         let cpu = Self.cpuVolume(views, voxelSize: voxelSize)
         let gpu = try #require(try MetalTSDFIntegrator.shared?.integrate(views, voxelSize: voxelSize))

@@ -86,9 +86,9 @@ final class MetalTSDFIntegrator: Sendable {
         var stepZ: SIMD4<Float>
         var intrinsics: SIMD4<Float>
         var pixelOffset: UInt32
-        var side: UInt32
-        var last: Float
-        var padding: UInt32 = 0
+        var width: UInt32
+        var lastX: Float
+        var lastY: Float
     }
 
     /// Mirrors the kernel's `TSDFUniforms`.
@@ -112,7 +112,7 @@ final class MetalTSDFIntegrator: Sendable {
         // Depth maps and the blocks each view touches, exactly as on the CPU.
         let prepared = ScanFusion.parallelMap(Array(views.indices)) { index -> (depth: [Float], touched: Set<SIMD3<Int32>>) in
             let view = views[index]
-            let count = view.side * view.side
+            let count = view.size.pixelCount
             let depth = precomputedDepths.flatMap { $0[index].count == count ? $0[index] : nil }
                 ?? TSDFVolume.filteredDepth(of: view)
             return (depth, TSDFVolume.touchedBlocks(of: view, depth: depth, step: step, voxelSize: voxelSize,
@@ -167,7 +167,7 @@ final class MetalTSDFIntegrator: Sendable {
         var chunks: [Range<Int>] = []
         var start = 0, bytes = 0
         for index in views.indices {
-            let viewBytes = views[index].side * views[index].side * 12
+            let viewBytes = views[index].size.pixelCount * 12
             if index > start, bytes + viewBytes > maxChunkBytes {
                 chunks.append(start..<index)
                 start = index
@@ -288,10 +288,10 @@ final class MetalTSDFIntegrator: Sendable {
                 stepX: worldToCamera * SIMD4(voxelSize, 0, 0, 0),
                 stepY: worldToCamera * SIMD4(0, voxelSize, 0, 0),
                 stepZ: worldToCamera * SIMD4(0, 0, voxelSize, 0),
-                intrinsics: view.frame.intrinsics, pixelOffset: UInt32(pixels), side: UInt32(view.side),
-                last: Float(view.side - 1)
+                intrinsics: view.frame.intrinsics, pixelOffset: UInt32(pixels), width: UInt32(view.size.width),
+                lastX: Float(view.size.width - 1), lastY: Float(view.size.height - 1)
             ))
-            pixels += view.side * view.side
+            pixels += view.size.pixelCount
         }
         let pixelCount = max(pixels, 1)
         guard let depthBuffer = device.makeBuffer(length: pixelCount * 4, options: .storageModeShared),
@@ -311,7 +311,7 @@ final class MetalTSDFIntegrator: Sendable {
         DispatchQueue.concurrentPerform(iterations: chunkViews.count) { local in
             let index = chunkViews[local]
             let view = views[index]
-            let count = view.side * view.side
+            let count = view.size.pixelCount
             let offset = pixelOffsets[local]
             let confidence = view.depth.confidence
             let incidence = grazingWeights?[index]
@@ -423,9 +423,9 @@ struct TSDFView {
     float4 stepZ;
     float4 intrinsics;
     uint pixelOffset;
-    uint side;
-    float last;
-    uint padding;
+    uint width;
+    float lastX;
+    float lastY;
 };
 
 struct TSDFUniforms {
@@ -488,8 +488,8 @@ kernel void tsdf_integrate(
         float invZ = precise::divide(1.0f, camera.z);
         float px = round(camera.x * invZ * view.intrinsics.x + view.intrinsics.z);
         float py = round(camera.y * invZ * view.intrinsics.y + view.intrinsics.w);
-        if (!(px >= 1 && py >= 1 && px < view.last && py < view.last)) continue;
-        uint pixel = view.pixelOffset + uint(py) * view.side + uint(px);
+        if (!(px >= 1 && py >= 1 && px < view.lastX && py < view.lastY)) continue;
+        uint pixel = view.pixelOffset + uint(py) * view.width + uint(px);
         float measured = depth[pixel];
         if (!(measured > 0)) continue;
         float signedDistance = measured - camera.z;

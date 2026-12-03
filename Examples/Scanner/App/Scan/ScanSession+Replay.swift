@@ -1,4 +1,5 @@
 import Foundation
+import LingBotMapCapture
 import LingBotMapCore
 import LingBotMapInference
 
@@ -12,8 +13,10 @@ extension ScanSession {
         let id = scanID
         reconstruction = Task { [weak self] in
             do {
-                let (preview, detail) = try await SampleScan.frames()
                 guard let self, self.scanID == id else { return }
+                let sizes = try await self.modelInputSizes()
+                let (preview, detail) = try await SampleScan.frames(previewSize: sizes.preview, detailSize: sizes.detail)
+                guard self.scanID == id, !Task.isCancelled else { return }
                 if SampleScan.shouldPrepare {
                     ScanFusion.prepareGPU()
                     if let streamingEngine = self.streamingEngine {
@@ -62,10 +65,13 @@ extension ScanSession {
                 if hasSecurityScope { url.stopAccessingSecurityScopedResource() }
             }
             do {
-                let recording = try await Self.readRecording(from: url)
-                try Self.validateReplayRecording(recording)
-                try Task.checkCancellation()
+                let source = try await Self.readRecording(from: url)
+                try Self.validateReplayRecording(source)
                 guard let self, self.scanID == id else { return }
+                let sizes = try await self.modelInputSizes()
+                let recording = try await Self.prepareReplayRecording(source, previewSize: sizes.preview, detailSize: sizes.detail)
+                try Task.checkCancellation()
+                guard self.scanID == id else { return }
                 #if DEBUG
                 self.recording = recording
                 #endif
@@ -108,6 +114,16 @@ extension ScanSession {
         return try ScanRecording(data: Data(contentsOf: url))
     }
 
+    @concurrent
+    private static func prepareReplayRecording(
+        _ recording: ScanRecording, previewSize: FrameSize, detailSize: FrameSize
+    ) async throws -> ScanRecording {
+        try ScanRecording(
+            preview: FrameSampler.replayFrames(recording.preview, alternate: recording.detail, size: previewSize),
+            detail: FrameSampler.replayFrames(recording.detail, alternate: recording.preview, size: detailSize)
+        )
+    }
+
     private static func validateReplayRecording(_ recording: ScanRecording) throws {
         guard (ModelInput.framesPerWindow...Limits.views).contains(recording.preview.count),
               recording.preview.count == recording.detail.count else {
@@ -121,11 +137,9 @@ extension ScanSession {
                                    preview.transform.columns.2, preview.transform.columns.3]
                 .flatMap { [$0.x, $0.y, $0.z, $0.w] }
             guard preview.id == index, detail.id == index,
-                  preview.side == ModelInput.previewSide, detail.side == ModelInput.detailSide,
-                  preview.rgb.count == preview.side * preview.side * 4,
-                  detail.rgb.count == detail.side * detail.side * 4,
-                  previewValues.allSatisfy({ $0.isFinite && $0 > 0 }),
-                  detailValues.allSatisfy({ $0.isFinite && $0 > 0 }),
+                  previewValues.allSatisfy(\.isFinite), detailValues.allSatisfy(\.isFinite),
+                  preview.intrinsics.x > 0, preview.intrinsics.y > 0,
+                  detail.intrinsics.x > 0, detail.intrinsics.y > 0,
                   transformValues.allSatisfy(\.isFinite) else {
                 throw ReconstructionError.invalidFrame
             }

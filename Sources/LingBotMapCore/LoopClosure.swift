@@ -130,9 +130,10 @@ enum LoopClosureDetector {
     }
 
     private static func descriptor(_ image: MatchImage) -> Descriptor? {
-        let side = image.frame.side
+        let size = image.frame.size
+        let width = size.width, height = size.height
         let grid = Descriptor.grid
-        guard side >= 2 * grid, image.gray.count == side * side else { return nil }
+        guard size.shortEdge >= 2 * grid, image.gray.count == size.pixelCount else { return nil }
         var luma: [Float] = []
         var gradients: [Float] = []
         luma.reserveCapacity(grid * grid)
@@ -140,14 +141,14 @@ enum LoopClosureDetector {
         for row in 0..<grid {
             for column in 0..<grid {
                 var total: Float = 0, gradient: Float = 0, count: Float = 0
-                let rows = max(1, row * side / grid)..<min(side - 1, (row + 1) * side / grid)
-                let columns = max(1, column * side / grid)..<min(side - 1, (column + 1) * side / grid)
+                let rows = max(1, row * height / grid)..<min(height - 1, (row + 1) * height / grid)
+                let columns = max(1, column * width / grid)..<min(width - 1, (column + 1) * width / grid)
                 for y in stride(from: rows.lowerBound, to: rows.upperBound, by: 2) {
                     for x in stride(from: columns.lowerBound, to: columns.upperBound, by: 2) {
-                        let index = y * side + x
+                        let index = y * width + x
                         total += image.gray[index]
                         gradient += abs(image.gray[index + 1] - image.gray[index - 1])
-                        gradient += abs(image.gray[index + side] - image.gray[index - side])
+                        gradient += abs(image.gray[index + width] - image.gray[index - width])
                         count += 1
                     }
                 }
@@ -280,15 +281,16 @@ enum LoopClosureDetector {
     }
 
     private static func samples(in view: DepthEstimate) -> [Sample] {
-        let strideSize = max(1, view.side / 28)
+        let width = view.size.width, height = view.size.height
+        let stepX = max(1, width / 28), stepY = max(1, height / 28)
         var samples: [Sample] = []
-        for row in stride(from: 1 + strideSize / 2, to: view.side - 1, by: strideSize) {
-            for column in stride(from: 1 + strideSize / 2, to: view.side - 1, by: strideSize) {
-                let pixel = row * view.side + column
+        for row in stride(from: 1 + stepY / 2, to: height - 1, by: stepY) {
+            for column in stride(from: 1 + stepX / 2, to: width - 1, by: stepX) {
+                let pixel = row * view.size.width + column
                 guard let depth = view.metricDepth(at: pixel, minimumConfidence: 2), !view.isOnEdge(pixel) else { continue }
                 let intrinsics = view.frame.intrinsics
                 let point = ray(x: Float(column), y: Float(row), intrinsics) * depth
-                let tile = (row * 4 / view.side) * 4 + column * 4 / view.side
+                let tile = (row * 4 / height) * 4 + column * 4 / width
                 samples.append(Sample(point: point, luma: view.image.gray[pixel], tile: tile))
             }
         }
@@ -314,10 +316,9 @@ enum LoopClosureDetector {
             guard transformed.z > 0.15 else { return nil }
             let x = transformed.x / transformed.z * intrinsics.x + intrinsics.z
             let y = transformed.y / transformed.z * intrinsics.y + intrinsics.w
-            let last = Float(view.side - 2)
-            guard x >= 1, y >= 1, x < last, y < last else { return nil }
+            guard x >= 1, y >= 1, x < Float(view.size.width - 2), y < Float(view.size.height - 2) else { return nil }
             let column = Int(x), row = Int(y)
-            let pixel = row * view.side + column, below = pixel + view.side
+            let pixel = row * view.size.width + column, below = pixel + view.size.width
             guard let d00 = view.metricDepth(at: pixel, minimumConfidence: 2),
                   let d10 = view.metricDepth(at: pixel + 1, minimumConfidence: 2),
                   let d01 = view.metricDepth(at: below, minimumConfidence: 2),
@@ -486,18 +487,19 @@ package enum LoopClosureGroundTruth {
     ) -> (constraint: (meters: Float, degrees: Float), tracked: (meters: Float, degrees: Float), depthScale: Float)? {
         func estimate(_ frame: ScanFrame, _ index: Int) -> DepthEstimate? {
             guard truth.depths.indices.contains(index) else { return nil }
-            let side = frame.side
-            var depth = [Float](repeating: 0, count: side * side)
+            let size = frame.size
+            var depth = [Float](repeating: 0, count: size.pixelCount)
             for pixel in depth.indices {
-                let x = (pixel % side) * truth.side / side, y = (pixel / side) * truth.side / side
-                depth[pixel] = truth.depths[index][y * truth.side + x]
+                let x = (pixel % size.width) * truth.size.width / size.width
+                let y = (pixel / size.width) * truth.size.height / size.height
+                depth[pixel] = truth.depths[index][y * truth.size.width + x]
             }
             let observation = DepthObservation(
-                rgb: frame.rgb, side: side, depth: depth, confidence: depth.map { $0 > 0 ? 4 : 0 },
+                rgb: frame.rgb, size: size, depth: depth, confidence: depth.map { $0 > 0 ? 4 : 0 },
                 translation: .zero, rotation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), fieldOfView: .zero
             )
             return DepthEstimate(image: MatchImage(frame), depth: observation, window: index,
-                                 correction: DepthCorrection(side: side, scale: 1), anchors: [], isAnchored: true)
+                                 correction: DepthCorrection(size: size, scale: 1), anchors: [], isAnchored: true)
         }
         guard let first = estimate(from, fromTruthIndex), let second = estimate(to, toTruthIndex),
               let reference = LoopClosureDetector.verify(0, 1, views: [first, second], similarity: 1, config: LoopClosureConfig())

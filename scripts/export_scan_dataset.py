@@ -15,11 +15,13 @@ import tempfile
 from PIL import Image
 
 MAGIC = b"LINGBOT-SCAN 1\n"
+RECTANGULAR_MAGIC = b"LINGBOT-SCAN 2\n"
 
 
 def export_recording(recording, output):
     with recording.open("rb") as source:
-        if source.read(len(MAGIC)) != MAGIC:
+        magic = source.read(len(MAGIC))
+        if magic not in (MAGIC, RECTANGULAR_MAGIC):
             raise ValueError("Unsupported scan recording format")
         length_bytes = source.read(4)
         if len(length_bytes) != 4:
@@ -47,12 +49,19 @@ def export_recording(recording, output):
                 if type(identifier) is not int or identifier < 0 or identifier in ids:
                     raise ValueError("View IDs must be unique nonnegative integers")
                 ids.add(identifier)
-                preview, detail = view["previewSide"], view["detailSide"]
-                if any(type(side) is not int or side < 1 or side > 8192 for side in (preview, detail)):
+                def size(role):
+                    if magic == MAGIC:
+                        return (view[f"{role}Side"],) * 2
+                    dimensions = view[f"{role}Size"]
+                    return dimensions["width"], dimensions["height"]
+
+                preview, detail = size("preview"), size("detail")
+                if any(type(value) is not int or not 1 <= value <= 8192 for value in (*preview, *detail)):
                     raise ValueError("Invalid image dimensions")
-                preview_bytes = source.read(preview * preview * 4)
-                rgba = source.read(detail * detail * 4)
-                if len(preview_bytes) != preview * preview * 4 or len(rgba) != detail * detail * 4:
+                preview_count, detail_count = math.prod(preview) * 4, math.prod(detail) * 4
+                preview_bytes = source.read(preview_count)
+                rgba = source.read(detail_count)
+                if len(preview_bytes) != preview_count or len(rgba) != detail_count:
                     raise ValueError("Truncated scan image data")
                 matrix = view["transform"]
                 intrinsics = view["detailIntrinsics"]
@@ -61,14 +70,14 @@ def export_recording(recording, output):
                 ) or intrinsics[0] <= 0 or intrinsics[1] <= 0:
                     raise ValueError("Invalid camera pose or intrinsics")
                 filename = f"images/{identifier:05d}.png"
-                Image.frombytes("RGBA", (detail, detail), rgba).convert("RGB").save(root / filename)
+                Image.frombytes("RGBA", detail, rgba).convert("RGB").save(root / filename)
                 # ScanFrame stores a column-major OpenCV camera-to-scene matrix.
                 # Nerfstudio uses OpenGL camera axes, with Y up and Z backward.
                 transform = [[matrix[col * 4 + row] * (1 if col in (0, 3) else -1)
                               for col in range(4)] for row in range(4)]
                 frames.append({"file_path": filename, "transform_matrix": transform,
                                "fl_x": intrinsics[0], "fl_y": intrinsics[1],
-                               "cx": intrinsics[2], "cy": intrinsics[3], "w": detail, "h": detail})
+                               "cx": intrinsics[2], "cy": intrinsics[3], "w": detail[0], "h": detail[1]})
             if source.read(1):
                 raise ValueError("Unexpected trailing scan data")
             (root / "transforms.json").write_text(json.dumps({"camera_model": "OPENCV", "frames": frames}, indent=2) + "\n")

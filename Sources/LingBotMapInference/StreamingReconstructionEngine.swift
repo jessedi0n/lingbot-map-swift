@@ -20,26 +20,36 @@ struct StreamingManifest: Decodable, Sendable {
         var isStateful: Bool { stateful ?? false }
     }
 
-    let side: Int
+    private let side: Int?
+    private let width: Int?
+    private let height: Int?
     let maxFrames: Int
     let maxPositions: Int?
     let tokensPerFrame: Int
     let functionName: String?
     let stages: [Stage]
 
+    var size: FrameSize? {
+        switch (width, height) {
+        case (let width?, let height?): FrameSize(width: width, height: height)
+        case (nil, nil): side.map(FrameSize.init(square:))
+        default: nil
+        }
+    }
+
     static func load(from models: ModelLocation) throws -> Self {
         guard let url = models.url("StreamingStages", extension: "json") else {
             throw ReconstructionError.missingModels
         }
         let manifest = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-        let hasCameraPose = manifest.stages.dropLast().last?.name == "CameraPose"
-        guard manifest.stages.first?.name == "ImageTokens",
+        guard let size = manifest.size, size.isModelInput,
+              manifest.tokensPerFrame == (size.width / 14) * (size.height / 14) + 6,
+              manifest.stages.first?.name == "ImageTokens",
               manifest.stages.last?.name == "DenseDepth",
               manifest.stages.count(where: { $0.outputs.contains("tap") }) == 4,
               manifest.maxFrames >= 2 else {
             throw ReconstructionError.incompatibleModel("Streaming manifest")
         }
-        _ = hasCameraPose
         return manifest
     }
 
@@ -92,9 +102,15 @@ public actor StreamingReconstructionEngine {
         models.url("StreamingStages", extension: "json") != nil
     }
 
-    /// Input image side in pixels defined by `StreamingStages.json`.
     public func inputSide() throws -> Int {
-        try loadManifest().side
+        try inputSize().width
+    }
+
+    /// Input dimensions from `StreamingStages.json`.
+    public func inputSize() throws -> FrameSize {
+        let manifest = try loadManifest()
+        guard let size = manifest.size else { throw ReconstructionError.incompatibleModel("Streaming manifest") }
+        return size
     }
 
     /// Loads every streaming stage and initializes its `MLState` KV cache ahead of the first frame.
@@ -132,7 +148,7 @@ public actor StreamingReconstructionEngine {
                 reset()
                 lastMetrics = previousMetrics
             }
-            let dummy = [UInt8](repeating: 128, count: manifest.side * manifest.side * 4)
+            let dummy = [UInt8](repeating: 128, count: try inputSize().pixelCount * 4)
             _ = try await observe(frame: dummy)
             metrics.warmUp = warmStart.duration(to: .now)
         }
@@ -169,8 +185,8 @@ public actor StreamingReconstructionEngine {
     public func observe(frame: [UInt8]) async throws -> DepthObservation {
         if isStateDirty { reset() }
         let manifest = try loadManifest()
-        let side = manifest.side
-        guard frame.count == side * side * 4 else {
+        let size = try inputSize()
+        guard frame.count == size.pixelCount * 4 else {
             throw ReconstructionError.invalidFrame
         }
 
@@ -190,8 +206,8 @@ public actor StreamingReconstructionEngine {
         let kindTensor = try scalarFloat32(frameKindValue)
         let (attnMask, camMask) = try masks(activeSlots: activeSlots, manifest: manifest)
 
-        var metrics = InferenceMetrics(side: side, windows: 1)
-        var current = try imageTensor(frame, side: side)
+        var metrics = InferenceMetrics(size: size, windows: 1)
+        var current = try imageTensor(frame, size: size)
         var taps: [MLMultiArray] = []
         taps.reserveCapacity(4)
 
@@ -266,7 +282,7 @@ public actor StreamingReconstructionEngine {
 
         return try observation(
             for: frame,
-            side: side,
+            size: size,
             depth: depthValues[0],
             confidence: depthValues[1],
             pose: pose
@@ -393,15 +409,15 @@ public actor StreamingReconstructionEngine {
         return array
     }
 
-    private func imageTensor(_ rgba: [UInt8], side: Int) throws -> MLMultiArray {
-        try CoreMLInferenceHelpers.imageTensor([rgba], side: side)
+    private func imageTensor(_ rgba: [UInt8], size: FrameSize) throws -> MLMultiArray {
+        try CoreMLInferenceHelpers.imageTensor([rgba], size: size)
     }
 
     private func observation(
-        for frame: [UInt8], side: Int, depth: MLMultiArray, confidence: MLMultiArray, pose: MLMultiArray?
+        for frame: [UInt8], size: FrameSize, depth: MLMultiArray, confidence: MLMultiArray, pose: MLMultiArray?
     ) throws -> DepthObservation {
         try CoreMLInferenceHelpers.observation(
-            for: frame, side: side, poseCount: 1, poseIndex: 0,
+            for: frame, size: size, poseCount: 1, poseIndex: 0,
             depth: depth, confidence: confidence, pose: pose, modelLabel: "Streaming depth or camera pose"
         )
     }

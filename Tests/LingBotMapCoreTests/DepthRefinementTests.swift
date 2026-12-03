@@ -82,7 +82,7 @@ import simd
             let window = views[start..<(start + 3)]
             let observations = window.map { view in
                 DepthObservation(
-                    rgb: view.depth.rgb, side: view.side, depth: view.depth.depth, confidence: view.depth.confidence,
+                    rgb: view.depth.rgb, size: view.size, depth: view.depth.depth, confidence: view.depth.confidence,
                     translation: view.frame.position, rotation: view.depth.rotation, fieldOfView: view.depth.fieldOfView
                 )
             }
